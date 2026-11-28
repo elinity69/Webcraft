@@ -57,7 +57,7 @@ const Chat = {
   },
   submit() {
     const inp = $('chat-input');
-    const text = inp.value.trim();
+    const text = netText(inp.value, NET_MAX_CHAT).trim();
     this.close();
     if (!text) return;
     if (text[0] === '/') Commands.run(text);
@@ -95,7 +95,7 @@ const Commands = {
     const cmd = parts[0].toLowerCase();
     const p = G.player;
     const requireHost = () => {
-      if (G.net && !G.net.isHostOrSingle) { Chat.add('§cOnly the host can use this command.'); return false; }
+      if (G.net && G.net.mode !== null && !G.net.isHostOrSingle) { Chat.add('§cOnly the host can use this command.'); return false; }
       return true;
     };
     switch (cmd) {
@@ -109,6 +109,8 @@ const Commands = {
         break;
       }
       case 'difficulty': {
+        // world rules are host-authoritative (a guest's local change diverged silently)
+        if (!requireHost()) break;
         const df = parts[1];
         if (!['peaceful', 'easy', 'normal', 'hard'].includes(df)) { Chat.add('§cUsage: /difficulty <peaceful|easy|normal|hard>'); break; }
         G.difficulty = df;
@@ -118,6 +120,7 @@ const Commands = {
         break;
       }
       case 'time': {
+        if (!requireHost()) break;
         if (parts[1] === 'set') {
           const map = { day: 1000, noon: 6000, night: 13000, midnight: 18000 };
           const t = map[parts[2]] !== undefined ? map[parts[2]] : parseInt(parts[2]);
@@ -185,110 +188,342 @@ const Commands = {
 // ============================================================================
 // Net — transport-agnostic host/peer mesh
 // ============================================================================
+// Visibility model (fix for "A sees B but B doesn't see A"):
+//  * Remote player avatars are owned EXCLUSIVELY by Net.remotePlayers. They
+//    are NOT members of G.entities any more, so no world-entity lifecycle
+//    (corpse cleanup after deathTime > 20, far-mob despawn > 140 blocks,
+//    dimension travel clearing G.entities, world rebuild on welcome) can ever
+//    remove them behind the network layer's back. The renderer draws them from
+//    Net.renderList (built per frame by Net.prepareRender()).
+//  * An avatar is only removed by an explicit 'left' or by the connection
+//    timeout (NET_TIMEOUT_MS without ANY packet from that player — the same
+//    30 s read-timeout pattern Minecraft's network stack uses).
+//  * The join handshake is idempotent: a repeated 'join' (lost welcome) or a
+//    snapshot from an unknown player always gets a (rate-limited) welcome, so a
+//    lost packet can never leave one side stuck invisible.
+//  * Snapshots carry the sender's dimension; avatars are only drawn in the
+//    viewer's own dimension.
+const NET_PROTO = 2;
+const NET_TIMEOUT_MS = 30000;        // no packet for 30 s → player timed out
+const NET_WELCOME_MIN_GAP_MS = 1000; // re-welcome rate limit per player
+const NET_SNAP_DIST = 8;             // MC teleport threshold (EntityPositionSync)
+
+// ---------- untrusted-input validation ----------
+// Everything that arrives over BroadcastChannel / the relay / WebRTC is
+// UNTRUSTED (OWASP: validate all input at the trust boundary). A malformed or
+// hostile packet must never throw inside the game loop, corrupt chunk arrays
+// (out-of-range indices, unknown block ids), or inject spoofed UI text.
+const NET_MAX_COORD = 30000000;      // MC world border
+const NET_MAX_NAME = 24, NET_MAX_CHAT = 256;
+const netNum = (v, lo, hi) => typeof v === 'number' && Number.isFinite(v) && v >= lo && v <= hi;
+const netInt = (v, lo, hi) => Number.isInteger(v) && v >= lo && v <= hi;
+// strip control characters (incl. bidi overrides) and cap length
+const netText = (v, max) => typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '').slice(0, max) : '';
+// player names may not carry § colour codes (no spoofed "[Server]" lines)
+const netName = (v) => netText(v, NET_MAX_NAME).replace(/§/g, '') || 'Player';
+const netDim = (v) => v === 0 || v === 1 || v === 2;
+function netValidBlock(o) {
+  return netInt(o.x, -NET_MAX_COORD, NET_MAX_COORD) && netInt(o.z, -NET_MAX_COORD, NET_MAX_COORD) &&
+    netInt(o.y, 0, WORLD_H - 1) && netInt(o.id, 0, BLOCKS.length - 1) && !!BLOCKS[o.id] &&
+    (o.m === undefined || netInt(o.m, 0, 255)) && netDim(o.d === undefined ? 0 : o.d);
+}
+function netValidEditEntry(e) {
+  if (!Array.isArray(e) || typeof e[0] !== 'string' || !Array.isArray(e[1])) return false;
+  const p = e[0].split(',');
+  if (p.length !== 3) return false;
+  const x = +p[0], y = +p[1], z = +p[2];
+  return netInt(x, -NET_MAX_COORD, NET_MAX_COORD) && netInt(y, 0, WORLD_H - 1) && netInt(z, -NET_MAX_COORD, NET_MAX_COORD) &&
+    netInt(e[1][0], 0, BLOCKS.length - 1) && !!BLOCKS[e[1][0]] && (e[1][1] === undefined || netInt(e[1][1], 0, 255));
+}
+const netEdits = (arr) => Array.isArray(arr) ? arr.filter(netValidEditEntry) : [];
+const TE_TYPES = new Set(['chest', 'furnace', 'crafting', 'brewing', 'anvil', 'sign', 'enchant']);
+function netValidTEKey(k) {
+  if (typeof k !== 'string' || k.length > 40 || !/^(\d\|)?-?\d+,-?\d+,-?\d+$/.test(k)) return false;
+  const t = teKeyParse(k);
+  return netDim(t.dim) && netInt(t.y, 0, WORLD_H - 1) && Math.abs(t.x) <= NET_MAX_COORD && Math.abs(t.z) <= NET_MAX_COORD;
+}
+// deep, bounded sanitize of an untrusted object; item stacks are re-validated
+// against the registry (unknown ids / counts > stack size are dropped)
+function netSanitizeDeep(root) {
+  const walk = (v, depth) => {
+    if (v === null || typeof v === 'boolean') return v;
+    if (typeof v === 'number') return Number.isFinite(v) ? v : 0;
+    if (typeof v === 'string') return netText(v, 64);
+    if (depth > 4 || typeof v !== 'object') return null;
+    if (Array.isArray(v)) return v.slice(0, 64).map((x) => walk(x, depth + 1));
+    if ('id' in v && 'count' in v) {
+      const it = ITEMS[v.id];
+      if (!Number.isInteger(v.id) || !it || !netInt(v.count, 1, it.stack || 64)) return null;
+    }
+    const out = {};
+    let n = 0;
+    for (const key of Object.keys(v)) {
+      if (++n > 32 || key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      out[key] = walk(v[key], depth + 1);
+    }
+    return out;
+  };
+  return walk(root, 0);
+}
+function netSanitizeTE(te) {
+  if (te === null) return null;
+  if (!te || typeof te !== 'object' || !TE_TYPES.has(te.type)) return undefined;
+  return netSanitizeDeep(te);
+}
+function netSanitizeStack(s) {
+  if (!s || typeof s !== 'object') return null;
+  const it = ITEMS[s.id];
+  if (!Number.isInteger(s.id) || !it || !netInt(s.count, 1, it.stack || 64)) return null;
+  const out = { id: s.id, count: s.count };
+  if (netNum(s.dur, 0, 1e6)) out.dur = s.dur;
+  if (s.ench && typeof s.ench === 'object') out.ench = netSanitizeDeep(s.ench);
+  return out;
+}
+
+// all block edits of every dimension: {0: [...], 1: [...], 2: [...]}. The
+// current world, cached dimension worlds and parked remote edits for
+// dimensions that were never visited all count (used by welcome AND save —
+// the old code only covered the current + cached worlds and sent the CURRENT
+// dimension's edits as "the" edits: a host standing in the Nether pasted Nether
+// blocks into the joining guest's Overworld)
+function collectDimEdits() {
+  const out = {};
+  if (G.dimEdits) for (const d of Object.keys(G.dimEdits)) out[d] = G.dimEdits[d];
+  if (typeof DIM_WORLDS !== 'undefined') for (const [d, w] of DIM_WORLDS) if (w && w.edits) out[d] = [...w.edits.entries()];
+  if (G.world) out[G.dimension | 0] = [...G.world.edits.entries()];
+  return out;
+}
+
+// single entry point for a fresh session — an old Net MUST be shut down first,
+// otherwise its BroadcastChannel/WebSocket stay alive as a "ghost" peer that
+// keeps receiving (and partially answering) traffic with a stale identity
+function createNet() {
+  if (G.net) { try { G.net.shutdown(); } catch (e) { console.warn('[net] shutdown of previous session failed', e); } }
+  G.net = new Net();
+  return G.net;
+}
+
 class Net {
   constructor() {
     this.mode = null;            // 'single' | 'bc-host' | 'bc-join' | 'rtc-host' | 'rtc-join' | 'ws'
     this.isHostOrSingle = true;
+    this.hosting = false;        // explicitly hosting (Host button) — never adopts a foreign welcome
     this.myName = 'Player' + randInt(100, 999);
-    this.myId = 'p' + Math.random().toString(36).slice(2, 9);
-    this.peers = new Map();      // id -> {send(fn), name, entity, lastSeen, pos info}
+    this.myId = 'p' + Math.random().toString(36).slice(2, 9) + Math.random().toString(36).slice(2, 5);
+    this.peers = new Map();      // id -> {name, lastSeen, welcomedAt}
+    this.remotePlayers = new Map(); // id -> avatar (Entity, NOT in G.entities)
+    this.renderList = [];        // avatars visible this frame (reused array)
     this.bc = null;
     this.dc = null;              // WebRTC datachannel (single peer P2P)
     this.ws = null;
     this.hostId = null;
-    this.snapshotT = 0;
+    this.joined = false;
     this.posT = 0;
-    this._closing = false;      // a fresh Net must never inherit a quit flag
+    this.timeT = 0;
+    this._closing = false;
     this._midSeq = 0;
     this._seen = new Map();
+    this._wsAttempt = 0;
+    // relay session secret (proves on reconnect that this id is ours)
+    this._wsKey = (() => { const b = new Uint8Array(16); crypto.getRandomValues(b); return [...b].map((x) => x.toString(16).padStart(2, '0')).join(''); })();
+    // Lamport clock + last-writer-wins registers (Lamport 1978): every block
+    // and container change is stamped (clock, senderId). All clients apply the
+    // same total order, so concurrent writes (both clients simulating fluids,
+    // crop growth, redstone, two players editing a chest) CONVERGE instead of
+    // ending up permanently different on each screen.
+    this.lamport = 0;
+    this.blockVer = new Map();   // "d|x,y,z" -> [clock, sender]
+    this.teVer = new Map();      // teKey -> [clock, sender]
+    this.teOwner = new Map();    // teKey -> playerId using it right now
+    this._teDirty = new Set();
+    this._teFlushT = 0;
+  }
+
+  _stamp() { return ++this.lamport; }
+  _observe(l) { if (netInt(l, 0, Number.MAX_SAFE_INTEGER) && l > this.lamport) this.lamport = l; }
+  // true if (l, from) is newer than what we hold for key → record it
+  _lww(map, key, l, from) {
+    if (!netInt(l, 0, Number.MAX_SAFE_INTEGER)) return true; // pre-v2 peer: no clock, apply
+    const cur = map.get(key);
+    const f = String(from || '');
+    if (cur && (cur[0] > l || (cur[0] === l && cur[1] >= f))) return false;
+    map.set(key, [l, f]);
+    return true;
   }
 
   log(msg, err) {
     const el = $('net-log');
-    if (el) { const d = mkEl('div', err ? 'err' : '', el, msg); el.scrollTop = el.scrollHeight; }
-    console.log('[net]', msg);
+    if (el) { mkEl('div', err ? 'err' : '', el, msg); el.scrollTop = el.scrollHeight; }
+    if (err) console.warn('[net]', msg); else console.log('[net]', msg);
   }
 
   // ---------- transport: send to all connected peers ----------
+  // Every transport here is a BROADCAST medium (BroadcastChannel, the relay
+  // room, the single RTC datachannel) — one send reaches everyone. The old
+  // extra per-peer reply loop sent every packet N+1 times over the relay
+  // (bandwidth + JSON.parse CPU on every receiver) for zero benefit.
   sendAll(obj) {
-    this._midSeq = (this._midSeq || 0) + 1;
-    // dedup id — MUST be scoped to the sender: a page reload restarts the
-    // counter at 1, and a receiver-side dedup keyed only on the number would
-    // then silently drop EVERY new message from that player (the "players
-    // stop seeing each other" bug). Sender id + counter is collision-free.
+    if (this._closing && obj.t !== 'left') return;
+    this._midSeq++;
+    // dedup id scoped to the sender (a reload restarts the counter at 1)
     obj._mid = this.myId + '-' + this._midSeq;
     obj._from = this.myId;
     const s = JSON.stringify(obj);
     this.bytesOut = (this.bytesOut || 0) + s.length; // F3 traffic meter
-    if (this.bc) this.bc.postMessage({ ...obj, _from: this.myId });
+    if (this.bc) { try { this.bc.postMessage(obj); } catch (e) { } }
     if (this.dc && this.dc.readyState === 'open') { try { this.dc.send(s); } catch (e) { } }
-    if (this.ws && this.ws.readyState === 1) { try { this.ws.send(s); } catch (e) { } }
-    for (const [, p] of this.peers) { if (p.send) { try { p.send(s); } catch (e) { } } }
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) { try { this.ws.send(s); } catch (e) { } }
   }
 
   broadcastBlock(x, y, z, id, m) {
     if (!this || this.mode === null) return;
-    this.sendAll({ t: 'block', d: G.dimension, x, y, z, id, m });
+    const d = G.dimension | 0;
+    const l = this._stamp();
+    this.blockVer.set(d + '|' + x + ',' + y + ',' + z, [l, this.myId]);
+    // batched: fluids/explosions change dozens of blocks per tick — one frame
+    // per tick instead of one per block (relay rate limit, per-frame overhead)
+    (this._blockBatch || (this._blockBatch = [])).push([d, x, y, z, id, m | 0, l]);
+    if (this._blockBatch.length >= 512) this.flushBlocks();
+  }
+  flushBlocks() {
+    const b = this._blockBatch;
+    if (!b || !b.length) return;
+    this._blockBatch = [];
+    this.sendAll({ t: 'blocks', b });
   }
   broadcastTime() { this.sendAll({ t: 'time', time: G.world.time, dim: G.dimension }); }
 
+  // ---------- handshake ----------
+  buildWelcome(to) {
+    return {
+      t: 'welcome', v: NET_PROTO, to, id: this.myId, name: this.myName,
+      seed: G.seed, time: G.world ? G.world.time : 6000, mode: G.gameMode, difficulty: G.difficulty || 'normal',
+      lamport: this.lamport,
+      dimEdits: collectDimEdits(),
+      // legacy field for pre-v2 guests: always the OVERWORLD edits
+      edits: (collectDimEdits()[0]) || [],
+      tes: this.serializeTEs(),
+      rain: G.rain, thunder: G.thunder,
+    };
+  }
+  // idempotent + rate-limited: safe to call for every join retry / unknown snapshot
+  sendWelcome(id, reply) {
+    if (!G.world) return; // host still building its world — the guest's join retry asks again
+    const peer = this.peers.get(id);
+    const now = performance.now();
+    if (peer && peer.welcomedAt && now - peer.welcomedAt < NET_WELCOME_MIN_GAP_MS) return;
+    if (peer) peer.welcomedAt = now;
+    const w = this.buildWelcome(id);
+    if (reply) reply(w); else this.sendAll(w);
+  }
+  // register (or refresh) a peer on the host; returns true if it is new
+  touchPeer(id, name) {
+    let peer = this.peers.get(id);
+    const isNew = !peer;
+    if (isNew) { peer = { name, lastSeen: performance.now(), welcomedAt: 0 }; this.peers.set(id, peer); }
+    peer.lastSeen = performance.now();
+    if (name) peer.name = name;
+    return isNew;
+  }
+  // only an actual host answers handshakes. Manual relay mode (no explicit
+  // host): deterministic tie-break so two "host-ish" clients never swap worlds
+  _answersHandshake(otherId) {
+    if (!this.isHostOrSingle || this.mode === null) return false;
+    if (this.hosting) return true;
+    return this.mode === 'ws' && !this.joined && String(this.myId) < String(otherId);
+  }
+
   // ---------- receive dispatcher ----------
   onMessage(obj, reply) {
+    if (!obj || typeof obj !== 'object' || this.mode === null) return;
     if (obj._from === this.myId) return;
     // dedup for dual-transport clients (BC + relay deliver the same frame twice)
     if (obj._mid) {
-      this._seen = this._seen || new Map();
       if (this._seen.has(obj._mid)) return;
-      this._seen.set(obj._mid, performance.now());
-      if (this._seen.size > 400) { const it = this._seen.keys(); for (let i = 0; i < 200; i++) this._seen.delete(it.next().value); }
+      this._seen.set(obj._mid, 1);
+      if (this._seen.size > 2000) { const it = this._seen.keys(); for (let i = 0; i < 1000; i++) this._seen.delete(it.next().value); }
+    }
+    // any packet from a known player counts as liveness (MC keep-alive semantics)
+    const src = obj._from || obj.id;
+    if (src) {
+      const rp = this.remotePlayers.get(src);
+      if (rp) rp.lastSeen = performance.now();
+      const pr = this.peers.get(src);
+      if (pr) pr.lastSeen = performance.now();
     }
     switch (obj.t) {
       case 'host-here': {
         // discovery announce (BroadcastChannel)
         if (this.mode === 'bc-join' && !this.joined) {
           this.hostId = obj.id;
-          reply({ t: 'join', id: this.myId, name: this.myName });
+          reply && reply({ t: 'join', v: NET_PROTO, id: this.myId, name: this.myName });
           this.log('Found host — joining...');
         }
         break;
       }
       case 'join': {
-        if (!this.isHostOrSingle) break;
-        if (this.peers.has(obj.id)) break; // join retries must not spam the chat
-        this.peers.set(obj.id, { name: obj.name, send: reply ? (s) => reply(JSON.parse(s) ? s : s) : null, lastSeen: performance.now(), bcReply: reply });
-        // send welcome with full state
-        const welcome = {
-          t: 'welcome', to: obj.id, id: this.myId, name: this.myName,
-          seed: G.seed, time: G.world.time, mode: G.gameMode, difficulty: G.difficulty || 'normal',
-          edits: [...G.world.edits.entries()],
-          tes: this.serializeTEs(),
-          rain: G.rain, thunder: G.thunder,
-        };
-        if (reply) reply(welcome);
-        Chat.add(T('chat.joined', { name: obj.name }));
-        // create remote player entity
+        if (typeof obj.id !== 'string' || obj.id === this.myId || !this._answersHandshake(obj.id)) break;
+        obj.name = netName(obj.name);
+        const isNew = this.touchPeer(obj.id, obj.name);
+        // ALWAYS answer — a repeated join means our previous welcome was lost
+        this.sendWelcome(obj.id, reply);
+        if (isNew) Chat.add(T('chat.joined', { name: obj.name || 'Player' }));
         this.ensureRemotePlayer(obj.id, obj.name);
         break;
       }
       case 'welcome': {
-        // a welcome addressed to ANOTHER player (3+ player rooms, dual
-        // transport echoes) must not rebuild our world — adopt only OUR
-        // welcome. to === 'rtc' is the RTC datachannel convention (the host
-        // doesn't know the joiner's id when the channel opens) and MUST pass.
+        // adopt only OUR welcome. to === 'rtc' is the RTC datachannel convention.
         if (obj.to !== undefined && obj.to !== this.myId && obj.to !== 'rtc') break;
+        if (this.hosting) break; // an explicit host never gives up its own world
+        if (!netNum(obj.seed, -4294967296, 4294967296)) break;
+        // normalize the untrusted world payload once
+        {
+          const de = {};
+          if (obj.dimEdits && typeof obj.dimEdits === 'object') for (const d of [0, 1, 2]) if (obj.dimEdits[d]) de[d] = netEdits(obj.dimEdits[d]);
+          if (!de[0]) de[0] = netEdits(obj.edits);
+          obj.dimEdits = de;
+          obj.edits = de[0];
+          obj.time = netNum(obj.time, 0, 1e12) ? obj.time : 6000;
+          obj.rain = netNum(obj.rain, 0, 1) ? obj.rain : 0;
+          obj.thunder = obj.thunder ? 1 : 0;
+          if (!['survival', 'creative', 'spectator', 'hardcore', 'adventure'].includes(obj.mode)) obj.mode = 'survival';
+          if (!['peaceful', 'easy', 'normal', 'hard'].includes(obj.difficulty)) obj.difficulty = 'normal';
+          obj.name = netName(obj.name);
+          this._observe(obj.lamport);
+        }
+        const resync = this.joined && obj.id === this.hostId;
         this.hostId = obj.id;
         this.isHostOrSingle = false;
         this.joined = true;
-        // build (or rebuild) the world deterministically from the host's data —
-        // a guest can join straight from the title screen, no local world needed.
-        // Same seed + already playing → keep the local world, only adopt state.
+        clearInterval(this._joinRetry);
         if (!G.world || (G.seed >>> 0) !== (obj.seed >>> 0)) {
+          this.blockVer.clear(); this.teVer.clear(); this.teOwner.clear();
           joinWorldFromHost(obj);
         } else {
-          G.world.edits = new Map(obj.edits);
-          // apply the host's edits into the generated chunks (setBlock handles
-          // heightmap, light and remesh; noEdit — the map already has them)
-          for (const [k, v] of G.world.edits) {
+          // other dimensions: replace their edit lists (cached worlds get the
+          // differing blocks applied, unvisited ones are parked)
+          for (const d of [0, 1, 2]) {
+            if (d === (G.dimension | 0) || !obj.dimEdits[d]) continue;
+            const dw = DIM_WORLDS.get(d);
+            if (dw) {
+              for (const [k, v] of obj.dimEdits[d]) {
+                const cur = dw.edits.get(k);
+                if (cur && cur[0] === v[0] && (cur[1] || 0) === (v[1] || 0)) continue;
+                dw.edits.set(k, [v[0], v[1] || 0]);
+                const [ex, ey, ez] = k.split(',').map(Number);
+                dw.setBlock(ex, ey, ez, v[0], v[1] || 0, { noEdit: true, noNet: true });
+              }
+            } else { G.dimEdits = G.dimEdits || {}; G.dimEdits[d] = obj.dimEdits[d]; }
+          }
+          // same world already here: apply ONLY the blocks that differ (a
+          // re-welcome after a dropped connection must not re-light/remesh
+          // thousands of unchanged edits)
+          const next = new Map(obj.dimEdits[G.dimension | 0] || []);
+          const prev = G.world.edits;
+          G.world.edits = next;
+          for (const [k, v] of next) {
+            const cur = prev.get(k);
+            if (cur && cur[0] === v[0] && (cur[1] || 0) === (v[1] || 0)) continue;
             const [ex, ey, ez] = k.split(',').map(Number);
             G.world.setBlock(ex, ey, ez, v[0], v[1], { noEdit: true, noNet: true });
           }
@@ -297,8 +532,6 @@ class Net {
           G.gameMode = obj.mode || G.gameMode;
           if (G.player) G.player.gameMode = G.gameMode;
           if (obj.difficulty) G.difficulty = obj.difficulty;
-          // same world already here (quit to title earlier) → drop back into
-          // the game, otherwise the guest stays stuck on the title screen
           if (G.state === 'title') {
             showScreen(null);
             G.state = 'playing';
@@ -307,187 +540,314 @@ class Net {
             requestPointerLock();
           }
         }
-        this.deserializeTEs(obj.tes);
-        // guests see the code in the ESC menu too (badge value only; showScreen toggles visibility)
+        this.deserializeTEs(Array.isArray(obj.tes) ? obj.tes : []);
         const val = document.getElementById('mp-code-value');
         if (val) val.textContent = this.roomCode;
+        this.ensureRemotePlayer(obj.id, obj.name);
+        if (resync) { this.log('Resynced with host'); break; }
         this.log('Connected! World seed: ' + obj.seed);
         Chat.add('§aConnected to ' + obj.name + "'s world");
         Chat.add(T('chat.mode_line', { mode: (G.gameMode || 'survival'), diff: (G.difficulty || 'normal') }));
         break;
       }
       case 'pos': {
-        if (obj.id === this.myId) break;
-        // handshake-healing (MC server behavior): receiving player data from
-        // an UNKNOWN player means the 'join' was lost (relay rotation, connect
-        // race, dropped socket) — the host re-sends the welcome immediately
-        // instead of leaving the other side invisible forever
-        if (this.isHostOrSingle && !this.peers.has(obj.id)) {
-          this.peers.set(obj.id, { name: obj.name, send: reply ? (s) => reply(s) : null, lastSeen: performance.now(), bcReply: reply });
-          const welcome = {
-            t: 'welcome', to: obj.id, id: this.myId, name: this.myName,
-            seed: G.seed, time: G.world.time, mode: G.gameMode, difficulty: G.difficulty || 'normal',
-            edits: [...G.world.edits.entries()],
-            tes: this.serializeTEs(),
-            rain: G.rain, thunder: G.thunder,
-          };
-          if (reply) reply(welcome);
-          Chat.add(T('chat.joined', { name: obj.name }));
-          this.ensureRemotePlayer(obj.id, obj.name);
+        if (typeof obj.id !== 'string' || obj.id.length > 32 || obj.id === this.myId) break;
+        if (!netNum(obj.x, -NET_MAX_COORD, NET_MAX_COORD) || !netNum(obj.y, -4096, 4096) || !netNum(obj.z, -NET_MAX_COORD, NET_MAX_COORD) ||
+          !netNum(obj.yaw, -1e4, 1e4) || !netNum(obj.pitch, -10, 10)) break;
+        if (obj.dim !== undefined && !netDim(obj.dim)) break;
+        if (!netNum(obj.sp, 0, 100)) obj.sp = 0;
+        obj.name = netName(obj.name);
+        // handshake healing: data from a player the host doesn't know means the
+        // join was lost (relay restart, connect race) → welcome immediately
+        if (this._answersHandshake(obj.id)) {
+          if (this.touchPeer(obj.id, obj.name)) Chat.add(T('chat.joined', { name: obj.name || 'Player' }));
+          if (!this.peers.get(obj.id).welcomedAt) this.sendWelcome(obj.id, reply);
         }
         const ent = this.ensureRemotePlayer(obj.id, obj.name);
-        // forensic audit fix: a dead avatar gets spliced from G.entities by
-        // the entity loop (deathTime > 20) but STAYS in remotePlayers —
-        // re-attach it here so the avatar can never go invisible
-        if (ent && !G.entities.includes(ent)) G.entities.push(ent);
-        if (ent) {
-          ent.dead = !!obj.d; // MC: the remote model tips over when the player dies
-          if (!ent.dead) ent.deathTime = 0;
-          // MC-style snapshot interpolation: keep the last two received
-          // positions and slide between them at a fixed delay. A per-tick
-          // lerp toward the target instead leaves an exponential tail (the
-          // avatar "ice-skates" after the sender stopped) and steps at 10 Hz.
-          // A >8-block delta is the MC teleport threshold (ServerEntity sends
-          // an EntityPositionSync packet) — snap instantly instead of gliding.
-          const jump = Math.hypot(
-            obj.x - (ent.tx !== undefined ? ent.tx : obj.x),
-            obj.y - (ent.ty !== undefined ? ent.ty : obj.y),
-            obj.z - (ent.tz !== undefined ? ent.tz : obj.z));
-          if (jump > 8) {
-            ent.x = obj.x; ent.y = obj.y; ent.z = obj.z;
-            ent.sx = ent.tx = obj.x; ent.sy = ent.ty = obj.y; ent.sz = ent.tz = obj.z;
-            ent.snapT = performance.now();
-          } else {
-            // burst coalescing: a throttled background tab delivers ~20 queued
-            // snapshots at once when it wakes up — sliding each one over the
-            // 50 ms window would fast-forward the avatar through the path.
-            // Keep the slide's start point and only move the target: the
-            // avatar glides to the NEWEST position smoothly.
-            if (ent.snapT && performance.now() - ent.snapT < 25) {
-              ent.tx = obj.x; ent.ty = obj.y; ent.tz = obj.z;
-            } else {
-              // remember the real snapshot interval: background tabs throttle to
-              // ~1 snapshot/s, and sliding the old 50 ms window over a 1 s gap
-              // made the avatar teleport — glide over the observed gap instead
-              ent.prevSnapGap = ent.snapT ? Math.min(1000, Math.max(50, performance.now() - ent.snapT)) : 50;
-              ent.sx = ent.tx !== undefined ? ent.tx : obj.x;
-              ent.sy = ent.ty !== undefined ? ent.ty : obj.y;
-              ent.sz = ent.tz !== undefined ? ent.tz : obj.z;
-              ent.tx = obj.x; ent.ty = obj.y; ent.tz = obj.z;
-              ent.snapT = performance.now();
-            }
-          }
-          // yaw along the shortest arc between snapshots. +π: the humanoid
-          // model's front is (sin(yaw), cos(yaw)) — the PLAYER's view direction
-          // is (-sin(yaw), -cos(yaw)); without the flip the avatar faces
-          // BACKWARDS (eyes end up behind the head)
-          ent.syaw = ent.tyaw !== undefined ? ent.tyaw : obj.yaw + Math.PI;
-          ent.tyaw = obj.yaw + Math.PI;
-          ent.tpitch = obj.pitch;
-          ent.walkSpeed = obj.sp || 0;
-          ent.swingT2 = obj.sw ? 10 : (ent.swingT2 || 0);
-          ent.lastSeen = performance.now(); // stale watchdog reference
-          if (ent.swingT2 > 0) ent.swingT2--;
+        if (ent) this.applySnapshot(ent, obj);
+        break;
+      }
+      case 'blocks': {
+        if (!Array.isArray(obj.b) || obj.b.length > 4096) break;
+        for (const e of obj.b) {
+          if (!Array.isArray(e) || e.length < 7) continue;
+          this.onMessage({ t: 'block', d: e[0], x: e[1], y: e[2], z: e[3], id: e[4], m: e[5], l: e[6], _from: obj._from }, null);
         }
-        const peer = this.peers.get(obj.id) || this.bcPeers?.get(obj.id);
         break;
       }
       case 'block': {
-        // cooperative model: remote edits are always applied (the sender's
-        // own world already has them; the host is not an authority filter)
+        if (!netValidBlock(obj)) break;
+        const d = obj.d | 0;
+        this._observe(obj.l);
+        if (!this._lww(this.blockVer, d + '|' + obj.x + ',' + obj.y + ',' + obj.z, obj.l, obj._from)) break; // a newer write already won
+        obj.d = d; obj.m = obj.m | 0;
         applyRemoteBlock(obj);
         break;
       }
-      case 'chat': Chat.add(obj.msg); break;
-      // the host's clock wins (host authority); a guest's local /time set is
-      // overridden at the next 5s sync
-      case 'time': if (!this.isHostOrSingle) G.world.time = obj.time; break;
-      // difficulty changes from the host apply instantly (peaceful despawns etc.)
+      case 'chat': {
+        const msg = netText(obj.msg, NET_MAX_CHAT);
+        if (msg) Chat.add(msg);
+        break;
+      }
+      case 'time':
+        if (this.isHostOrSingle || !G.world || !netNum(obj.time, 0, 1e12)) break;
+        G.world.time = obj.time;
+        // the periodic sync also carries weather → late or lost weather
+        // packets heal within 5 s
+        if (netNum(obj.rain, 0, 1)) { G.rain = obj.rain; G.thunder = obj.thunder ? 1 : 0; }
+        break;
       case 'difficulty':
         if (!this.isHostOrSingle && ['peaceful', 'easy', 'normal', 'hard'].includes(obj.d)) {
           G.difficulty = obj.d;
           Chat.add('§7Schwierigkeit: §f' + obj.d);
         }
         break;
-      case 'weather': G.rain = obj.rain; G.thunder = obj.thunder; break;
-      case 'te': this.applyTE(obj.k, obj.te); break;
+      case 'weather':
+        if (this.isHostOrSingle || !netNum(obj.rain, 0, 1)) break; // host-authoritative
+        G.rain = obj.rain; G.thunder = obj.thunder ? 1 : 0;
+        break;
+      case 'te': {
+        if (!netValidTEKey(obj.k)) break;
+        const te = netSanitizeTE(obj.te);
+        if (te === undefined) break;
+        this._observe(obj.l);
+        // ownership: whoever has the container open simulates it
+        if (obj.own) this.teOwner.set(obj.k, String(obj._from || ''));
+        else if (this.teOwner.get(obj.k) === obj._from) this.teOwner.delete(obj.k);
+        if (!this._lww(this.teVer, obj.k, obj.l, obj._from)) break;
+        this.applyTE(obj.k, te);
+        break;
+      }
+      default:
+        if (ENT_MSG_TYPES.has(obj.t)) EntSync.onMessage(this, obj);
+        break;
       case 'left': {
-        const e = this.remotePlayers?.get(obj.id);
-        const peer = this.peers.get(obj.id);
-        if (!e && !peer) break; // duplicate left (client shutdown + relay close) → chat once only
-        if (e) {
-          e.dead = true;
-          const i = G.entities.indexOf(e);
-          if (i >= 0) G.entities.splice(i, 1); // fully despawn — a dead corpse must not linger
-          this.remotePlayers.delete(obj.id);
-        }
-        this.peers.delete(obj.id);
-        Chat.add(T('chat.left', { name: obj.name || e?.nameTag || 'Player' }));
+        if (typeof obj.id !== 'string' || obj.id === this.myId) break;
+        // a relay-originated 'left' (no _from) is trusted; a peer may only announce ITSELF
+        if (obj._from && obj._from !== obj.id) break;
+        this.removeRemotePlayer(obj.id, obj.name, true);
         break;
       }
     }
   }
 
+  // MC-style snapshot interpolation state update for one received 'pos'
+  applySnapshot(ent, obj) {
+    const now = performance.now();
+    const dim = obj.dim | 0;
+    const wasDead = ent.dead;
+    ent.dead = !!obj.d;               // MC: the remote model tips over when the player dies
+    if (!ent.dead || !wasDead) ent.deathTime = 0;
+    const dimChanged = ent.dim !== dim;
+    ent.dim = dim;
+    if (obj.name && obj.name !== ent.nameTag) ent.nameTag = obj.name;
+    const jump = ent.hasPos ? Math.hypot(obj.x - ent.tx, obj.y - ent.ty, obj.z - ent.tz) : Infinity;
+    // snap (no glide): first snapshot, dimension change, respawn (MC
+    // respawn = position sync), explicit teleport flag, or > 8 blocks
+    if (!ent.hasPos || dimChanged || obj.snap || (wasDead && !ent.dead) || jump > NET_SNAP_DIST) {
+      ent.x = ent.sx = ent.tx = obj.x;
+      ent.y = ent.sy = ent.ty = obj.y;
+      ent.z = ent.sz = ent.tz = obj.z;
+      ent.prevSnapGap = 50;
+      ent.snapT = now;
+      ent.syaw = ent.tyaw = obj.yaw + Math.PI;
+      ent.yaw = ent.yawO = ent.tyaw;
+    } else if (now - ent.snapT < 25) {
+      // burst coalescing (throttled sender flushes many snapshots at once):
+      // keep the slide's start, move only the target
+      ent.tx = obj.x; ent.ty = obj.y; ent.tz = obj.z;
+      ent.tyaw = obj.yaw + Math.PI;
+    } else {
+      ent.prevSnapGap = Math.min(1000, Math.max(50, now - ent.snapT));
+      this._sample(ent, now);           // continue from where the avatar IS
+      ent.sx = ent.x; ent.sy = ent.y; ent.sz = ent.z; ent.syaw = ent.yaw;
+      ent.tx = obj.x; ent.ty = obj.y; ent.tz = obj.z;
+      // +π: the humanoid model's front is (sin(yaw), cos(yaw)), the player's
+      // view direction is (-sin(yaw), -cos(yaw))
+      ent.tyaw = obj.yaw + Math.PI;
+      ent.snapT = now;
+    }
+    ent.hasPos = true;
+    ent.gm = ['survival', 'creative', 'spectator', 'hardcore', 'adventure'].includes(obj.gm) ? obj.gm : 'survival';
+    ent.hi = netInt(obj.hi, -1, ITEMS.length - 1) ? obj.hi : -1;
+    ent.tpitch = obj.pitch;
+    ent.walkSpeed = obj.sp || 0;
+    if (obj.sw) ent.swingT2 = 10;
+    ent.lastSeen = now;
+  }
+
+  // interpolated pose at time `now` (constant-speed slide over the observed gap)
+  _sample(e, now) {
+    if (!e.hasPos) return;
+    const interval = Math.min(1000, Math.max(50, e.prevSnapGap || 50));
+    const a = Math.min(1, Math.max(0, (now - (e.snapT || now)) / interval));
+    e.x = e.sx + (e.tx - e.sx) * a;
+    e.y = e.sy + (e.ty - e.sy) * a;
+    e.z = e.sz + (e.tz - e.sz) * a;
+    let dyaw = e.tyaw - e.syaw;
+    while (dyaw > Math.PI) dyaw -= Math.PI * 2;
+    while (dyaw < -Math.PI) dyaw += Math.PI * 2;
+    e.yaw = e.syaw + dyaw * a;
+    e.pitch = e.tpitch ?? e.pitch;
+  }
+
+  isAvatarVisible(e) {
+    return e.hasPos && (e.dim | 0) === (G.dimension | 0) && !(e.dead && e.deathTime > 20);
+  }
+
+  // called once per rendered frame: frame-accurate interpolation (not
+  // tick-sampled) + the list of avatars the renderer should draw
+  prepareRender(now) {
+    const list = this.renderList;
+    list.length = 0;
+    for (const e of this.remotePlayers.values()) {
+      if (!e.dead) this._sample(e, now);
+      e.rx = e.x; e.ry = e.y; e.rz = e.z;
+      e.yawO = e.yaw;                   // pose is already frame-interpolated
+      if (this.isAvatarVisible(e)) list.push(e);
+    }
+    return list;
+  }
+
   serializeTEs() {
     const out = [];
-    for (const [k, te] of G.tileEntities) {
-      const [d] = [0];
-      out.push([k, te]);
-    }
+    if (G.tileEntities) for (const [k, te] of G.tileEntities) out.push([k, te]);
     return out;
   }
   deserializeTEs(arr) {
-    for (const [k, te] of arr) G.tileEntities.set(k, te);
+    for (const e of arr) {
+      if (!Array.isArray(e) || !netValidTEKey(e[0])) continue;
+      const te = netSanitizeTE(e[1]);
+      if (te) this.applyTE(e[0], te);
+    }
   }
+  // apply IN PLACE: an open container UI keeps its reference to the TE object,
+  // so a remote change shows up immediately instead of being overwritten by
+  // the stale copy when the UI closes
   applyTE(k, te) {
-    G.tileEntities.set(k, te);
-    // remesh chunk
-    const [x, y, z] = k.split(',').map(Number);
-    const c = G.world.getChunk(x >> 4, z >> 4);
-    if (c) c.dirty = true;
+    if (!G.tileEntities) return;
+    const cur = G.tileEntities.get(k);
+    if (te === null) {
+      G.tileEntities.delete(k);
+      if (UI.openTEPos === k && UI.isOpen()) UI.closeContainer();
+    } else if (cur && cur.type === te.type) {
+      for (const key of Object.keys(cur)) delete cur[key];
+      Object.assign(cur, te);
+      if (UI.openTE === cur && UI.isOpen()) {
+        if (cur.type === 'furnace' && UI.paintFurnace) UI.paintFurnace();
+        else if (cur.type === 'brewing' && UI.paintBrewing) UI.paintBrewing();
+        if (UI.refreshOpen) UI.refreshOpen();
+      }
+    } else {
+      G.tileEntities.set(k, te);
+    }
+    const t = teKeyParse(k);
+    if (G.world && t.dim === (G.dimension | 0)) {
+      const c = G.world.getChunk(t.x >> 4, t.z >> 4);
+      if (c) c.dirty = true;
+    }
+  }
+
+  // ---------- container ownership (one simulator per container) ----------
+  _sendTE(key, own) {
+    if (this.mode === null) return;
+    const te = G.tileEntities.has(key) ? G.tileEntities.get(key) : null;
+    const l = this._stamp();
+    this.teVer.set(key, [l, this.myId]);
+    this.sendAll({ t: 'te', k: key, te, l, own: own ? 1 : 0 });
+  }
+  claimTE(key) { this.teOwner.set(key, this.myId); this._sendTE(key, true); }
+  releaseTE(key) {
+    if (this.teOwner.get(key) === this.myId) this.teOwner.delete(key);
+    this._teDirty.delete(key);
+    this._sendTE(key, false);
+  }
+  markTEDirty(key) { this._teDirty.add(key); }
+  // the player using a container simulates it; otherwise the nearest player
+  // in that dimension (ties → lowest id). Every client evaluates the same rule
+  isTEAuthority(key, x, z) {
+    const owner = this.teOwner.get(key);
+    if (owner) {
+      if (owner === this.myId) return true;
+      if (this.remotePlayers.has(owner)) return false;
+      this.teOwner.delete(key); // owner left / timed out
+    }
+    const dim = G.dimension | 0;
+    const p = G.player;
+    if (!p) return false;
+    let best = Math.hypot(p.x - x, p.z - z), bestId = this.myId;
+    for (const e of this.remotePlayers.values()) {
+      if (!e.hasPos || e.dead || (e.dim | 0) !== dim) continue;
+      const d = Math.hypot(e.x - x, e.z - z);
+      if (d < best - 0.5 || (Math.abs(d - best) <= 0.5 && e.remoteId < bestId)) { best = d; bestId = e.remoteId; }
+    }
+    return bestId === this.myId;
   }
 
   ensureRemotePlayer(id, name) {
-    this.remotePlayers = this.remotePlayers || new Map();
+    if (!id || id === this.myId) return null;
     let e = this.remotePlayers.get(id);
     if (!e) {
-      // a stale fallen model must never linger as a ghost in G.entities
-      if (e) { const i = G.entities.indexOf(e); if (i >= 0) G.entities.splice(i, 1); }
       const def = Object.assign({}, MOB_DEFS.player_remote, { model: 'humanoid' });
-      e = new Entity('player_remote', G.player.x, G.player.y, G.player.z, def, {});
-      e.nameTag = name;
+      // no position yet — hasPos stays false until the first snapshot, so the
+      // avatar never flashes up at the viewer's own position
+      e = new Entity('player_remote', 0, -1000, 0, def, {});
       e.remoteId = id;
       e.hittable = false;
       e.isRemotePlayer = true;
-      e.noAI = true; // position/animation come purely from snapshots — local mob AI would fight them
-      e.tx = e.x; e.ty = e.y; e.tz = e.z;
-      G.entities.push(e);
+      e.noAI = true;
+      e.hasPos = false;
+      e.dim = 0;
+      e.sx = e.tx = e.x; e.sy = e.ty = e.y; e.sz = e.tz = e.z;
+      e.syaw = e.tyaw = e.yaw;
+      e.snapT = 0;
+      e.lastSeen = performance.now();
       this.remotePlayers.set(id, e);
     }
+    if (name) e.nameTag = name;
     return e;
+  }
+
+  removeRemotePlayer(id, name, announce) {
+    const e = this.remotePlayers.get(id);
+    const peer = this.peers.get(id);
+    if (!e && !peer) return; // duplicate left (client shutdown + relay close) → chat once only
+    this.remotePlayers.delete(id);
+    this.peers.delete(id);
+    for (const [k, owner] of this.teOwner) if (owner === id) this.teOwner.delete(k);
+    EntSync.onPlayerRemoved(this, id);
+    if (e) { const i = this.renderList.indexOf(e); if (i >= 0) this.renderList.splice(i, 1); }
+    if (announce) Chat.add(T('chat.left', { name: name || (e && e.nameTag) || (peer && peer.name) || 'Player' }));
+    // the HOST is gone (quit or timed out): a guest must not keep playing a
+    // world nobody serves any more (MC: "Connection lost") — back to the title
+    if (id === this.hostId && this.joined && !this.hosting && G.net === this) {
+      setTimeout(() => {
+        if (G.net !== this) return;
+        quitToTitle();
+        Chat.add('§cVerbindung zum Host verloren — die Welt wurde geschlossen.');
+      }, 0);
+    }
   }
 
   // ---------- BroadcastChannel mode ----------
   startBC(host, code) {
     this.mode = host ? 'bc-host' : 'bc-join';
     this.isHostOrSingle = host;
-    // room code: host generates a 6-char code, guests join by entering it
+    this.hosting = !!host;
     if (host && !this.roomCode) {
       const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+      const rnd = new Uint32Array(6);
+      crypto.getRandomValues(rnd);
       this.roomCode = '';
-      for (let i = 0; i < 6; i++) this.roomCode += chars[Math.floor(Math.random() * chars.length)];
+      for (let i = 0; i < 6; i++) this.roomCode += chars[rnd[i] % chars.length];
     } else if (code) this.roomCode = code.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
     if (!this.roomCode || this.roomCode.length < 4) {
-      // guest without a code: listen on the shared LAN discovery channel and
-      // hop onto whatever host announces itself there ("join same browser")
       if (!host) { this._discoveryJoin = true; this.roomCode = 'LAN'; }
       else this.roomCode = 'DEFAULT';
     }
     this.bc = new BroadcastChannel('webcraft-' + this.roomCode);
     this._bindChannel();
     if (host) {
-      // announce on the private room channel AND the shared discovery channel;
-      // also ANSWER discovery requests immediately (guest does not wait 1.5 s)
       this._disco = new BroadcastChannel('webcraft-LAN');
       this._disco.onmessage = (ev) => {
         const obj = ev.data;
@@ -503,28 +863,26 @@ class Net {
         } catch (e) { }
       }, 1500);
       this.log(T('net.hosting'));
-      // the HUD badge is ONLY shown inside menu overlays (showScreen) — never during gameplay
       const val = document.getElementById('mp-code-value');
       if (val) val.textContent = this.roomCode;
       Chat.add(T('net.mp_code_chat', { code: this.roomCode }));
     } else {
       this.log(T('net.searching'));
-      // instant discovery request instead of waiting for the next announce tick
       if (this._discoveryJoin) {
-        setTimeout(() => { try { this.bc.postMessage({ t: 'discover', id: this.myId }); } catch (e) { } }, 120);
+        setTimeout(() => { try { this.bc && this.bc.postMessage({ t: 'discover', id: this.myId }); } catch (e) { } }, 120);
       } else {
-        // coded join: request membership directly and retry every 1.5 s until
-        // the host answers (no dependence on announce timing)
-        this.sendAll({ t: 'join', id: this.myId, name: this.myName });
+        // coded join: request membership directly and retry until the host
+        // answers. The host re-sends the welcome on every retry, so a lost
+        // welcome heals within 1.5 s instead of never.
+        this.sendAll({ t: 'join', v: NET_PROTO, id: this.myId, name: this.myName });
         this._joinRetry = setInterval(() => {
           if (this.joined || this.mode === null) { clearInterval(this._joinRetry); return; }
-          this.sendAll({ t: 'join', id: this.myId, name: this.myName });
+          this.sendAll({ t: 'join', v: NET_PROTO, id: this.myId, name: this.myName });
         }, 1500);
       }
-      setTimeout(() => { if (!this.joined) this.log(T('net.no_host_yet'), true); }, 4000);
-      // guest stuck on the search screen: send them back with a clear message
+      setTimeout(() => { if (!this.joined && this.mode !== null) this.log(T('net.no_host_yet'), true); }, 4000);
       setTimeout(() => {
-        if (!this.joined && G.state === 'title') {
+        if (!this.joined && this.mode !== null && G.net === this && G.state === 'title') {
           showScreen('multiplayer-screen');
           Chat.add(T('net.no_host_title'));
         }
@@ -532,20 +890,14 @@ class Net {
     }
   }
 
-  // channel message binding — re-runnable so a discovery guest can hop onto
-  // the host's private room channel without losing the handler
   _bindChannel() {
-    this.bc.onmessage = (ev) => {
+    const bc = this.bc;
+    bc.onmessage = (ev) => {
+      if (bc !== this.bc) return; // late event of a channel we already left
       const obj = ev.data;
-      // peer.send() hands us JSON strings (sendAll stringifies for the WS/WebRTC
-      // transports). Spreading a string would explode it into character-indexed
-      // garbage on the channel — parse first, then target the envelope.
+      if (!obj || typeof obj !== 'object') return;
       const reply = (o) => { try { this.bc.postMessage({ ...(typeof o === 'string' ? JSON.parse(o) : o), _to: obj.id }); } catch (e) { } };
-      if (obj._to && obj._to !== this.myId && obj.t !== 'welcome') return;
-      // discovery guest: a host announced itself — hop onto his private room
-      // channel and start the join handshake. Prefer hosts that are IN-GAME
-      // (obj.playing); a host that already announced but never answers (stale
-      // tab) is retried once, then the guest returns to the discovery channel.
+      if (obj._to && obj._to !== this.myId) return; // unicast for someone else
       if (this._discoveryJoin && obj.t === 'host-here' && obj.ch && obj.ch !== this.roomCode) {
         if (this._triedHosts && this._triedHosts.has(obj.ch) && !obj.playing) return;
         this._triedHosts = this._triedHosts || new Set();
@@ -556,39 +908,48 @@ class Net {
         this._bindChannel();
         this._triedHosts.add(this.roomCode);
         this.log(T('net.found', { code: this.roomCode }));
-        this.sendAll({ t: 'join', id: this.myId, name: this.myName });
-        // fallback: no welcome within 2.5 s → this announce was stale; go back
-        // to the discovery channel and keep searching
+        this.sendAll({ t: 'join', v: NET_PROTO, id: this.myId, name: this.myName });
+        // keep asking until welcomed (idempotent on the host)
+        clearInterval(this._joinRetry);
+        this._joinRetry = setInterval(() => {
+          if (this.joined || this.mode === null) { clearInterval(this._joinRetry); return; }
+          this.sendAll({ t: 'join', v: NET_PROTO, id: this.myId, name: this.myName });
+        }, 1000);
         setTimeout(() => {
           if (!this.joined && G.net === this && this.mode === 'bc-join') {
             this.log(T('net.not_answering'));
+            clearInterval(this._joinRetry);
             try { this.bc.close(); } catch (e) { }
             this.roomCode = 'LAN';
             this.bc = new BroadcastChannel('webcraft-LAN');
             this._bindChannel();
             this._discoveryJoin = true;
-            setTimeout(() => { try { this.bc.postMessage({ t: 'discover', id: this.myId }); } catch (e) { } }, 120);
+            setTimeout(() => { try { this.bc && this.bc.postMessage({ t: 'discover', id: this.myId }); } catch (e) { } }, 120);
           }
-        }, 2500);
+        }, 4000);
         return;
       }
       this.onMessage(obj, reply);
     };
+    bc.onmessageerror = () => this.log('BroadcastChannel: message could not be deserialized', true);
   }
 
   // ---------- WebRTC manual mode ----------
   async startRTC(host) {
     this.mode = host ? 'rtc-host' : 'rtc-join';
     this.isHostOrSingle = host;
+    this.hosting = !!host;
     this.rtcPC = new RTCPeerConnection({
-      // public STUN in the documented MDN RTCIceServer `urls` syntax (Google's
-      // servers follow the webrtc.org samples convention). Host candidates
-      // alone suffice inside one LAN; STUN covers most home-NAT topologies.
-      // A TURN relay is the documented remedy for symmetric NATs (none free).
+      // MDN RTCIceServer `urls` syntax; STUN covers most home NATs. A TURN
+      // relay is the documented remedy for symmetric NATs.
       iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }],
     });
     const area = $('sdp-area');
     this.rtcPC.ondatachannel = (ev) => this.setupDC(ev.channel);
+    this.rtcPC.onconnectionstatechange = () => {
+      const st = this.rtcPC && this.rtcPC.connectionState;
+      if (st === 'failed' || st === 'disconnected') this.log('WebRTC: ' + st, true);
+    };
     if (host) {
       this.dc = this.rtcPC.createDataChannel('game', { ordered: true });
       this.setupDC(this.dc);
@@ -613,26 +974,25 @@ class Net {
     const desc = JSON.parse(atob(code.trim()));
     await this.rtcPC.setRemoteDescription(desc);
     this.log('Connected! Applying world...');
-    // send join+welcome
-    setTimeout(() => {
-      this.peers.set('rtc', { name: 'Friend', send: null, lastSeen: performance.now() });
-      this.sendAll({ t: 'welcome', to: 'rtc', id: this.myId, name: this.myName, seed: G.seed, time: G.world.time, mode: G.gameMode, edits: [...G.world.edits.entries()], tes: this.serializeTEs(), rain: G.rain, thunder: G.thunder });
-    }, 500);
+    const sendWelcome = () => this.sendAll(this.buildWelcome('rtc'));
+    if (this.dc && this.dc.readyState === 'open') sendWelcome();
+    else if (this.dc) this.dc.addEventListener('open', sendWelcome, { once: true });
   }
   waitForIce(pc) {
     return new Promise((resolve) => {
       if (pc.iceGatheringState === 'complete') return resolve();
       const check = () => { if (pc.iceGatheringState === 'complete') { cleanup(); resolve(); } };
-      const cleanup = () => { clearInterval(t); pc.removeEventListener('icegatheringstatechange', check); };
-      const t = setInterval(check, 200);
+      const cleanup = () => { clearTimeout(t); pc.removeEventListener('icegatheringstatechange', check); };
       pc.addEventListener('icegatheringstatechange', check);
-      setTimeout(() => { cleanup(); resolve(); }, 4000); // don't wait forever
+      const t = setTimeout(() => { cleanup(); resolve(); }, 4000); // don't wait forever
     });
   }
   setupDC(dc) {
     this.dc = dc;
     dc.onmessage = (ev) => {
-      try { this.onMessage(JSON.parse(ev.data)); } catch (e) { }
+      let obj;
+      try { obj = JSON.parse(ev.data); } catch (e) { return; }
+      this.onMessage(obj, null);
     };
     dc.onopen = () => this.log('DataChannel open — connected!');
     dc.onclose = () => this.log('DataChannel closed', true);
@@ -640,144 +1000,150 @@ class Net {
 
   // ---------- WebSocket relay ----------
   connectWS(url) {
-    try {
-      if (!url || url === 'undefined') { this.log('Relay-URL ungültig — Internet-Modus übersprungen.', true); return; }
-      this._wsUrl = url;
-      this._closing = false;      // a fresh connect cancels a quit flag
-      this._roomJoined = false;   // the room-joined confirmation must be re-earned
-      this.ws = new WebSocket(url);
-      if (!this.bc) { this.mode = 'ws'; this.isHostOrSingle = !this._wsJoinedAsClient; }
-      this.ws.onopen = () => {
-        this._wsBackoff = 0; // connection healthy — reset retry backoff
-        this.log(T('net.relay_connected', { room: (this.roomCode || 'default') }));
-        this.ws.send(JSON.stringify({ t: 'join-room', room: 'webcraft-' + (this.roomCode || 'default'), id: this.myId, name: this.myName }));
-        // hardening: OUR relay confirms with room-joined — anything else is a
-        // foreign service on that URL (wrong Render service name)
-        setTimeout(() => {
-          if (this.ws && this.ws.readyState === 1 && !this._roomJoined) {
-            this.log(T('net.relay_unexpected'), true);
-          }
-        }, 3000);
-        // coded join over the relay: request membership immediately (no wait)
-        if (!this.isHostOrSingle) this.sendAll({ t: 'join', id: this.myId, name: this.myName });
-      };
-      this.ws.onmessage = (ev) => {
-        try {
-          const obj = JSON.parse(ev.data);
-          if (obj.t === 'room-joined') { this._roomJoined = true; this.log(T('net.relay_room')); return; }
-          // peer.send() hands JSON strings — parse before targeting, or the
-          // spread explodes the string into character-indexed garbage
-          this.onMessage(obj, (o) => { try { this.ws.send(JSON.stringify({ ...(typeof o === 'string' ? JSON.parse(o) : o), _to: obj.id })); } catch (e) { } });
-        } catch (e) { }
-      };
-      this.ws.onclose = () => {
-        this.log(T('net.relay_disconnected'), true);
-        this.scheduleWsReconnect();
-      };
-      this.ws.onerror = () => this.log(T('net.relay_error'), true);
-    } catch (e) { this.log('WS error: ' + e.message, true); }
+    if (this._closing) return;
+    if (!url || url === 'undefined') { this.log('Relay-URL ungültig — Internet-Modus übersprungen.', true); return; }
+    this._wsUrl = url;
+    this._roomJoined = false;
+    // never leave a previous socket alive: a zombie socket stays a member of
+    // the relay room with OUR id and later produces a bogus 'left' for us
+    const prev = this.ws;
+    if (prev) {
+      prev.onopen = prev.onmessage = prev.onclose = prev.onerror = null;
+      try { prev.close(1000, 'reconnect'); } catch (e) { }
+    }
+    // first connect without a BroadcastChannel = manual relay mode. A reconnect
+    // must NOT reset the role (a guest would turn back into a host).
+    if (this.mode === null && !this.bc) { this.mode = 'ws'; this.isHostOrSingle = true; }
+    let ws;
+    try { ws = new WebSocket(url); } catch (e) { this.log('WS error: ' + e.message, true); this.scheduleWsReconnect(); return; }
+    this.ws = ws;
+    ws.onopen = () => {
+      if (ws !== this.ws) return;
+      this.log(T('net.relay_connected', { room: (this.roomCode || 'default') }));
+      ws.send(JSON.stringify({ t: 'join-room', v: NET_PROTO, room: 'webcraft-' + (this.roomCode || 'default'), id: this.myId, name: this.myName, key: this._wsKey }));
+      setTimeout(() => {
+        if (ws === this.ws && ws.readyState === WebSocket.OPEN && !this._roomJoined) this.log(T('net.relay_unexpected'), true);
+      }, 3000);
+      // coded join / re-join after reconnect: ask immediately (idempotent)
+      if (!this.hosting && !this.isHostOrSingle) this.sendAll({ t: 'join', v: NET_PROTO, id: this.myId, name: this.myName });
+      this.posT = 0; // announce our position right away after (re)connecting
+    };
+    ws.onmessage = (ev) => {
+      if (ws !== this.ws) return;
+      let obj;
+      try { obj = JSON.parse(ev.data); } catch (e) { return; }
+      if (!obj || typeof obj !== 'object') return;
+      if (obj.t === 'room-joined') { this._roomJoined = true; this._wsAttempt = 0; this.log(T('net.relay_room')); return; }
+      if (obj.t === 'room-full') { this.log('Raum ist voll (max. Spielerzahl erreicht).', true); this._closing = true; return; }
+      if (obj.t === 'id-taken') { this.log('Relay: Spieler-ID bereits vergeben — bitte neu beitreten.', true); this._closing = true; return; }
+      if (obj._to && obj._to !== this.myId) return; // unicast for someone else (old relays broadcast it)
+      this.onMessage(obj, (o) => {
+        try { ws.send(JSON.stringify({ ...(typeof o === 'string' ? JSON.parse(o) : o), _to: obj._from || obj.id })); } catch (e) { }
+      });
+    };
+    ws.onclose = (ev) => {
+      if (ws !== this.ws) return;
+      this.log(T('net.relay_disconnected') + (ev && ev.code ? ' (' + ev.code + ')' : ''), true);
+      this.scheduleWsReconnect();
+    };
+    ws.onerror = () => { if (ws === this.ws) this.log(T('net.relay_error'), true); };
   }
 
-  // exponential-backoff reconnect for the relay WebSocket — Render free
-  // instances spin down and rotate; a dropped socket must heal itself
+  // exponential backoff with full jitter (Render free instances spin down /
+  // restart — a thundering herd of instant reconnects must be avoided)
   scheduleWsReconnect() {
-    if (this._closing) return;                       // explicit quit → stay down
-    if (!this._wsUrl) return;                        // never connected with a valid URL — no loop on 'undefined'
-    const now = performance.now();
-    if (now - (this._lastWsTry || 0) < 800) return;  // debounce double-fires
-    this._lastWsTry = now;
+    if (this._closing || !this._wsUrl || this.mode === null) return;
     clearTimeout(this._wsReconnectT);
+    const n = Math.min(this._wsAttempt++, 6);
+    const delay = 400 + Math.random() * Math.min(15000, 500 * 2 ** n);
     this._wsReconnectT = setTimeout(() => {
       if (this._closing || this.mode === null) return;
       this.log(T('net.relay_retry'));
       this.connectWS(this._wsUrl);
-    }, 1200);
+    }, delay);
   }
 
-  // ---------- per-tick sync ----------
+  // ---------- per-tick sync (20 TPS, also in hidden tabs via the worker clock) ----------
   tick() {
     if (this.mode === null) return;
-    // periodic time sync — the host is the clock authority. Without this the
-    // tabs' day/night cycles drift apart within minutes (measured: 8 min apart)
-    this.timeT = (this.timeT || 0) + 1;
-    if (this.timeT >= 100) { // every 5s at 20 TPS
+    // host is the clock authority — periodic sync keeps day/night aligned
+    if (++this.timeT >= 100) {
       this.timeT = 0;
-      if (this.isHostOrSingle) this.sendAll({ t: 'time', time: G.world.time, dim: G.dimension });
+      if (this.isHostOrSingle && G.world) this.sendAll({ t: 'time', time: G.world.time, dim: G.dimension, rain: G.rain || 0, thunder: G.thunder ? 1 : 0 });
     }
-    this.posT--;
-    // MC servers keep sending position data in EVERY in-game state — playing,
-    // menus, containers, death screen. The old gate skipped 'container' and
-    // 'dead', which made the sender invisible to the partner after 5 s.
-    if (this.posT <= 0 && G.player && G.state !== 'title' && G.state !== 'loading') {
-      this.posT = 1; // 20 Hz — Minecraft sends 20 positions/s
+    // containers this client simulates: publish changes at most 2×/s
+    if (++this._teFlushT >= 10) {
+      this._teFlushT = 0;
+      for (const k of this._teDirty) this._sendTE(k, this.teOwner.get(k) === this.myId);
+      this._teDirty.clear();
+    }
+    // snapshots in EVERY in-game state (playing, menus, containers, death
+    // screen) — MC keeps sending, and the snapshot doubles as keep-alive
+    if (--this.posT <= 0 && G.player && G.state !== 'title' && G.state !== 'loading') {
+      this.posT = 1; // 20 Hz
       const p = G.player;
-      this.sendAll({
-        t: 'pos', id: this.myId, name: this.myName,
-        x: +p.x.toFixed(2), y: +p.y.toFixed(2), z: +p.z.toFixed(2),
-        yaw: +p.yaw.toFixed(2), pitch: +p.pitch.toFixed(2),
-        sp: +Math.hypot(p.vx, p.vz).toFixed(2), sw: p.swingT > .5,
-        d: p.dead ? 1 : 0, // MC: the remote model tips over when you die
-      });
+      const r2 = (v) => Math.round(v * 100) / 100;
+      const pkt = {
+        t: 'pos', id: this.myId, name: this.myName, dim: G.dimension | 0,
+        x: r2(p.x), y: r2(p.y), z: r2(p.z),
+        yaw: r2(p.yaw), pitch: r2(p.pitch),
+        sp: r2(Math.hypot(p.vx, p.vz)), sw: p.swingT > .5 ? 1 : 0,
+        d: p.dead ? 1 : 0,
+        gm: p.gameMode || G.gameMode || 'survival',
+        hi: (p.getHeldItem && p.getHeldItem()) ? p.getHeldItem().id : -1,
+      };
+      if (this._snapNext) { pkt.snap = 1; this._snapNext = false; }
+      this.sendAll(pkt);
     }
-    // interpolate remote players — MC-style snapshots: slide at constant speed
-    // between the last two received positions (20 Hz → 50 ms delay). The old
-    // per-tick lerp(0.25) left an exponential tail (avatar "ice-skates" on
-    // after the sender stopped) and visibly stepped at 10 Hz.
-    if (this.remotePlayers) {
-      const nowMs = performance.now();
-      for (const [rid, e] of this.remotePlayers) {
-        // stale watchdog: a page that closed without delivering its 'left'
-        // message (unload quirk) despawns after 5 s of silence
-        if (!e.dead && e.lastSeen && nowMs - e.lastSeen > 15000) {
-          e.dead = true;
-          const i = G.entities.indexOf(e);
-          if (i >= 0) G.entities.splice(i, 1);
-          this.remotePlayers.delete(rid);
-          this.peers.delete(rid);
-          Chat.add(T('chat.left', { name: e.nameTag || 'Player' }));
-          continue;
-        }
-        if (e.dead) { e.deathTime++; continue; } // tip the fallen model over
-        // adaptive snapshot window: 50 ms at the regular 20 Hz send rate, but
-        // stretched up to 1 s when the sender's tab is throttled — the avatar
-        // glides over the real gap instead of teleporting in 1 s steps
-        const interval = Math.min(1000, Math.max(50, e.prevSnapGap || 50));
-        const a = Math.min(1, (nowMs - (e.snapT || nowMs)) / interval);
-        const sx = e.sx ?? e.tx ?? e.x, sy = e.sy ?? e.ty ?? e.y, sz = e.sz ?? e.tz ?? e.z;
-        e.x = sx + ((e.tx ?? sx) - sx) * a;
-        e.y = sy + ((e.ty ?? sy) - sy) * a;
-        e.z = sz + ((e.tz ?? sz) - sz) * a;
-        // yaw along the shortest arc
-        e.yawO = e.yaw; // for emitPart's interpolated body yaw (keep BEFORE reassigning)
-        let dyaw = (e.tyaw ?? e.yaw) - (e.syaw ?? e.yaw);
-        while (dyaw > Math.PI) dyaw -= Math.PI * 2;
-        while (dyaw < -Math.PI) dyaw += Math.PI * 2;
-        e.yaw = (e.syaw ?? e.yaw) + dyaw * a;
-        e.pitch = e.tpitch ?? e.pitch;
-        // animation phase: previous values kept for the render-alpha interpolation.
-        // The phase constant MUST match local mobs (walkSpeed is in ticks-velocity
-        // units ≈ 0.2 while walking; the old ×22 cycled the legs ~13 rad/s = shaking)
-        e.walkAnimO = e.walkAnim;
-        e.walkSpeedO = e.walkSpeed;
-        e.walkAnim += (e.walkSpeed || 0) * 3.2;
+    this.flushBlocks();
+    const nowMs = performance.now();
+    EntSync.tick(this);
+    for (const [rid, e] of this.remotePlayers) {
+      // connection timeout: no packet at all for 30 s (dead or alive)
+      if (nowMs - (e.lastSeen || nowMs) > NET_TIMEOUT_MS) {
+        this.removeRemotePlayer(rid, e.nameTag, true);
+        continue;
       }
+      if (e.dead) { if (e.deathTime < 1000) e.deathTime++; continue; }
+      if (e.swingT2 > 0) e.swingT2--;
+      this._sample(e, nowMs);
+      // animation phase (same constant as local mobs), previous values kept
+      // for the render-alpha interpolation
+      e.walkAnimO = e.walkAnim;
+      e.walkSpeedO = e.walkSpeed;
+      e.walkAnim += (e.walkSpeed || 0) * 3.2;
     }
   }
 
+  // teleports/respawn/dimension travel: receivers snap instead of gliding
+  markTeleport() { this._snapNext = true; this.posT = 0; }
+
   shutdown() {
-    this._closing = true; // stop the WS reconnect loop — an explicit quit stays down
+    if (this._closing) return;
     const badge = document.getElementById('mp-code-badge');
     if (badge) badge.style.display = 'none';
-    this.sendAll({ t: 'left', id: this.myId, name: this.myName });
+    if (this.mode !== null) { this.flushBlocks(); this.sendAll({ t: 'left', id: this.myId, name: this.myName }); }
+    this._closing = true; // stop the WS reconnect loop — an explicit quit stays down
     clearInterval(this._announce);
     clearInterval(this._joinRetry);
     clearTimeout(this._wsReconnectT);
     try { this._disco && this._disco.close(); } catch (e) { }
     try { this.bc && this.bc.close(); } catch (e) { }
     try { this.dc && this.dc.close(); } catch (e) { }
-    try { this.ws && this.ws.close(); } catch (e) { }
+    try { this.rtcPC && this.rtcPC.close(); } catch (e) { }
+    if (this.ws) {
+      const ws = this.ws;
+      ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+      // close AFTER the queued 'left' frame: close() performs the closing
+      // handshake after already-buffered data (WHATWG WebSockets)
+      try { ws.close(1000, 'quit'); } catch (e) { }
+    }
+    this.bc = this.dc = this.ws = this._disco = null;
     this.mode = null;
     this.peers.clear();
+    this.remotePlayers.clear();
+    this.renderList.length = 0;
+    EntSync.reset();
   }
 }
 
@@ -788,11 +1154,17 @@ function applyRemoteBlock(obj) {
   // blocks for OTHER dimensions: apply to the cached dimension world, or park
   // them in its edit list so nothing is lost when the player travels there
   if (obj.d !== G.dimension) {
+    const k = obj.x + ',' + obj.y + ',' + obj.z;
     const dw = (typeof DIM_WORLDS !== 'undefined') && DIM_WORLDS.get(obj.d);
-    if (dw) dw.setBlock(obj.x, obj.y, obj.z, obj.id, obj.m, { noNet: true });
-    else {
+    if (dw) {
+      // record first: setBlock() returns early for chunks that aren't loaded
+      // in the cached world, which silently dropped the edit before
+      dw.edits.set(k, [obj.id, obj.m || 0]);
+      dw.setBlock(obj.x, obj.y, obj.z, obj.id, obj.m, { noEdit: true, noNet: true });
+    } else {
+      // parked list (O(1) append — the old concat copied the whole list per packet)
       G.dimEdits = G.dimEdits || {};
-      G.dimEdits[obj.d] = (G.dimEdits[obj.d] || []).concat([[obj.x + ',' + obj.y + ',' + obj.z, [obj.id, obj.m || 0]]]);
+      (G.dimEdits[obj.d] = G.dimEdits[obj.d] || []).push([k, [obj.id, obj.m || 0]]);
     }
     return;
   }
@@ -803,10 +1175,8 @@ function applyRemoteBlock(obj) {
   G.world.setBlock(obj.x, obj.y, obj.z, obj.id, obj.m, { noEdit: true, noNet: true });
 }
 
-// tile entity change broadcast (called on container close)
+// tile entity change broadcast (placement, removal; container close goes
+// through Net.releaseTE). A missing TE is sent as null = "removed".
 function broadcastTE(key) {
-  if (G.net && G.net.mode !== null) {
-    const te = G.tileEntities.get(key);
-    if (te) G.net.sendAll({ t: 'te', k: key, te });
-  }
+  if (G.net && G.net.mode !== null) G.net._sendTE(key, false);
 }

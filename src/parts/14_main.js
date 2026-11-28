@@ -7,10 +7,21 @@ function requestPointerLock() {
   if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
   const c = $('game-canvas');
   if (!c.requestPointerLock) return;
+  // MDN Element.requestPointerLock(): returns a Promise in current browsers;
+  // { unadjustedMovement: true } disables OS mouse acceleration (raw input,
+  // the documented option for games). Browsers/OSes without support reject
+  // with NotSupportedError → retry once without the option.
+  const onErr = (err) => {
+    if (err && err.name === 'NotSupportedError' && !requestPointerLock._noRaw) {
+      requestPointerLock._noRaw = true;
+      try { const r2 = c.requestPointerLock(); if (r2 && r2.catch) r2.catch(() => { }); } catch (e) { }
+    }
+    // other rejections: browser cooldown after ESC — the next canvas click retries
+  };
   try {
-    const r = c.requestPointerLock();
-    if (r && r.catch) r.catch(() => { /* browser cooldown — canvas click retries */ });
-  } catch (e) { /* ignore */ }
+    const r = requestPointerLock._noRaw ? c.requestPointerLock() : c.requestPointerLock({ unadjustedMovement: true });
+    if (r && r.catch) r.catch(onErr);
+  } catch (e) { onErr(e); }
 }
 
 // ---------- Input ----------
@@ -22,9 +33,11 @@ function setupInput() {
     if (b) b.blur();
   }, true);
   window.addEventListener('keydown', (e) => {
-    if (document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA')) {
-      if (e.code === 'Enter') Chat.submit();
-      if (e.code === 'Escape') Chat.close();
+    if (document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA' || document.activeElement.tagName === 'SELECT')) {
+      if (document.activeElement.id === 'chat-input') {
+        if (e.code === 'Enter') Chat.submit();
+        if (e.code === 'Escape') Chat.close();
+      }
       return;
     }
     if (G.state === 'playing' && (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'ArrowDown')) e.preventDefault();
@@ -63,7 +76,11 @@ function setupInput() {
         case 'KeyT': e.preventDefault(); Chat.open(); break;
         case 'Slash': e.preventDefault(); Chat.open(); $('chat-input').value = '/'; break;
         case 'F3': G.f3 = !G.f3; $('f3-debug').style.display = G.f3 ? 'flex' : 'none'; break;
-        case 'F11': document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen(); break;
+        case 'F11': {
+          const fp = document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen({ navigationUI: 'hide' });
+          if (fp && fp.catch) fp.catch((err) => console.warn('fullscreen:', err.message));
+          break;
+        }
         case 'KeyQ': {
           const s = p.getHeldItem();
           if (s) {
@@ -313,6 +330,20 @@ const ChunkManager = {
     if (!w || !p) return;
     const pcx = Math.floor(p.x / CH), pcz = Math.floor(p.z / CH);
     const R = G.settings.renderDist;
+    // entity authority: mobs next to a remote player need terrain on THIS
+    // client (MC servers load chunks around every player) — generate a small
+    // radius around each remote player and never unload chunks they stand in
+    const others = (G.net && G.net.mode !== null && EntSync.isAuthority()) ? EntSync.proxies() : [];
+    if (others.length) {
+      let g2 = 0;
+      for (const q of others) {
+        const qcx = Math.floor(q.x / CH), qcz = Math.floor(q.z / CH);
+        for (let dx = -3; dx <= 3 && g2 < 1; dx++) for (let dz = -3; dz <= 3 && g2 < 1; dz++) {
+          const c = w.getChunk(qcx + dx, qcz + dz);
+          if (!c || !c.generated) { w.ensureChunk(qcx + dx, qcz + dz); g2++; }
+        }
+      }
+    }
     // generate nearest missing chunks (spiral by distance)
     let gen = 0;
     for (let r = 0; r <= R && gen < budgetGen; r++) {
@@ -325,7 +356,8 @@ const ChunkManager = {
     }
     // unload far chunks
     for (const [key, c] of w.chunks) {
-      if (Math.max(Math.abs(c.cx - pcx), Math.abs(c.cz - pcz)) > R + 3) {
+      if (Math.max(Math.abs(c.cx - pcx), Math.abs(c.cz - pcz)) > R + 3 &&
+        !others.some((q) => Math.max(Math.abs(c.cx - Math.floor(q.x / CH)), Math.abs(c.cz - Math.floor(q.z / CH))) <= 4)) {
         G.renderer.removeChunkGL(key + ':' + G.dimension);
         w.chunks.delete(key);
         w._lcKey = null;
@@ -480,10 +512,18 @@ const RandomTicks = {
 const Weather = {
   timer: randInt(3000, 12000),
   tick() {
-    if (--this.timer <= 0) {
+    // weather STATE is host-authoritative (MC: ServerLevel.advanceWeatherCycle
+    // runs on the server only). Guests used to roll their own random weather
+    // and thunder and silently diverged from the host for up to 17 minutes.
+    const authority = !G.net || G.net.mode === null || G.net.isHostOrSingle;
+    if (authority && --this.timer <= 0) {
       if (G.rain > 0) { G.rain = 0; G.thunder = 0; this.timer = randInt(6000, 20000); Chat.actionBar('The weather has cleared.'); }
       else { G.rain = .4 + rand() * .6; this.timer = randInt(2000, 8000); Chat.actionBar('It starts to rain...'); }
-      if (G.net && G.net.isHostOrSingle) G.net.sendAll({ t: 'weather', rain: G.rain, thunder: G.thunder });
+      if (G.net && G.net.mode !== null) G.net.sendAll({ t: 'weather', rain: G.rain, thunder: G.thunder });
+    }
+    if (authority && !G.thunder && G.rain > .85 && chance(.0005)) {
+      G.thunder = 1;
+      if (G.net && G.net.mode !== null) G.net.sendAll({ t: 'weather', rain: G.rain, thunder: G.thunder });
     }
     if (G.rain > 0 && G.dimension === 0) {
       // particles around player
@@ -504,8 +544,7 @@ const Weather = {
         }
       }
       // thunder (rare lightning strike, subtle sky illumination without blinding screen flash)
-      if (G.thunder || (G.rain > .85 && chance(.0005))) {
-        G.thunder = 1;
+      if (G.thunder) {
         if (chance(.0004)) {
           this.flash = 0.35;
           SFX.playExplosion();
@@ -712,16 +751,128 @@ function updateF3() {
 }
 
 // ---------- Save / Load ----------
+// ---------- Save storage: IndexedDB (MDN: the API for large structured
+// client-side data; localStorage is a ~5 MB synchronous string store) ----------
+// Worlds live in the 'worlds' object store (JSON string per world), a small
+// 'meta' store feeds the world list synchronously from memory. Old saves in
+// localStorage are migrated once and then removed (frees the 5 MB quota).
+// Without IndexedDB (very old / locked-down browsers) the legacy localStorage
+// path is used transparently.
+const SaveStore = {
+  db: null,
+  index: new Map(),      // name -> {seed, mode, t}
+  _chain: Promise.resolve(),
+  _readyP: null,
+  init() {
+    if (this._readyP) return this._readyP;
+    this._readyP = new Promise((resolve) => {
+      let req;
+      try { req = indexedDB.open('webcraft', 1); } catch (e) { console.warn('IndexedDB unavailable:', e && e.message); resolve(false); return; }
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains('worlds')) db.createObjectStore('worlds');
+        if (!db.objectStoreNames.contains('meta')) db.createObjectStore('meta');
+      };
+      req.onblocked = () => console.warn('IndexedDB upgrade blocked by another tab');
+      req.onerror = () => { console.warn('IndexedDB open failed:', req.error && req.error.message); resolve(false); };
+      req.onsuccess = () => {
+        const db = req.result;
+        // another tab upgrading the schema: close so it can proceed (MDN versionchange)
+        db.onversionchange = () => { db.close(); this.db = null; };
+        const tx = db.transaction('meta', 'readonly');
+        const cur = tx.objectStore('meta').openCursor();
+        cur.onsuccess = () => {
+          const c = cur.result;
+          if (c) { this.index.set(String(c.key), c.value || {}); c.continue(); }
+        };
+        tx.oncomplete = () => { this.db = db; this.migrateLegacy().then(() => resolve(true)); };
+        tx.onerror = () => { console.warn('IndexedDB read failed'); resolve(false); };
+      };
+    });
+    return this._readyP;
+  },
+  _tx(stores, mode, fn) {
+    return new Promise((resolve, reject) => {
+      if (!this.db) { reject(new Error('no db')); return; }
+      let tx;
+      try { tx = this.db.transaction(stores, mode); } catch (e) { reject(e); return; }
+      let result;
+      tx.oncomplete = () => resolve(result);
+      tx.onabort = tx.onerror = () => reject(tx.error || new Error('transaction failed'));
+      result = fn(tx);
+    });
+  },
+  // writes are serialized: the last save always wins, even if two overlap
+  put(name, json, meta) {
+    this.index.set(name, meta);
+    // a failed write must not poison the queue for every later save
+    const p = this._chain.catch(() => { }).then(() => this._tx(['worlds', 'meta'], 'readwrite', (tx) => {
+      tx.objectStore('worlds').put(json, name);
+      tx.objectStore('meta').put(meta, name);
+    }));
+    this._chain = p;
+    return p;
+  },
+  get(name) {
+    return this._tx(['worlds'], 'readonly', (tx) => {
+      const out = { v: null };
+      const r = tx.objectStore('worlds').get(name);
+      r.onsuccess = () => { out.v = r.result; };
+      return out;
+    }).then((o) => o.v);
+  },
+  remove(name) {
+    this.index.delete(name);
+    const p = this._chain.catch(() => { }).then(() => this._tx(['worlds', 'meta'], 'readwrite', (tx) => {
+      tx.objectStore('worlds').delete(name);
+      tx.objectStore('meta').delete(name);
+    }));
+    this._chain = p;
+    return p;
+  },
+  // one-time move of pre-IndexedDB saves out of localStorage
+  async migrateLegacy() {
+    let names = [];
+    try { names = JSON.parse(localStorage.getItem('webcraft_worlds') || '[]'); } catch (e) { names = []; }
+    if (!Array.isArray(names) || !names.length) return;
+    for (const n of names) {
+      if (typeof n !== 'string') continue;
+      let raw = null;
+      try { raw = localStorage.getItem('webcraft_world_' + n); } catch (e) { }
+      if (!raw) continue;
+      if (!this.index.has(n)) {
+        let meta = {};
+        try { const d = JSON.parse(raw); meta = { seed: d.seed, mode: d.mode, t: Date.now() }; } catch (e) { continue; }
+        try { await this.put(n, raw, meta); } catch (e) { console.warn('migration failed for', n, e); continue; }
+      }
+      try { localStorage.removeItem('webcraft_world_' + n); } catch (e) { }
+    }
+    try { localStorage.removeItem('webcraft_worlds'); } catch (e) { }
+    console.log('[save] migrated', names.length, 'world(s) from localStorage to IndexedDB');
+  },
+};
+
 const SaveSystem = {
   keyFor(name) { return 'webcraft_world_' + name; },
+  ready() { return SaveStore.init(); },
   list() {
+    if (SaveStore.db) return [...SaveStore.index.keys()];
     try { return JSON.parse(localStorage.getItem('webcraft_worlds') || '[]'); } catch (e) { return []; }
   },
+  meta(name) {
+    if (SaveStore.db) return SaveStore.index.get(name) || null;
+    const d = this._legacyLoad(name);
+    return d ? { seed: d.seed, mode: d.mode } : null;
+  },
   save() {
-    if (!G.worldName || !G.player) return;
+    if (!G.worldName || !G.player || !G.world) return;
+    // a multiplayer GUEST never persists the host's world (MC: the client
+    // doesn't save server worlds). It used to write "LAN Welt" and mark it as
+    // the last world, so the guest later "hosted" a stale copy of someone
+    // else's world — mixed with edits of every other host it had joined.
+    if (G.net && G.net.mode !== null && !G.net.isHostOrSingle) return;
     const p = G.player;
-    const dimEdits = { [G.dimension]: [...G.world.edits.entries()] };
-    for (const [dim, w] of DIM_WORLDS) if (dim !== G.dimension) dimEdits[dim] = [...w.edits.entries()];
+    const dimEdits = collectDimEdits();
     const data = {
       v: 2, name: G.worldName, seed: G.seed, mode: G.gameMode, hardcore: G.hardcore, difficulty: G.difficulty || 'normal',
       time: G.world.time, dimension: G.dimension, rain: G.rain, thunder: G.thunder,
@@ -736,24 +887,71 @@ const SaveSystem = {
       adv: [...G.advancements],
       stats: G.stats,
     };
-    try {
-      localStorage.setItem(this.keyFor(G.worldName), JSON.stringify(data));
-      const names = this.list();
-      if (!names.includes(G.worldName)) { names.push(G.worldName); localStorage.setItem('webcraft_worlds', JSON.stringify(names)); }
-      // track the last played world — the multiplayer host re-opens it
-      try { localStorage.setItem('wc_lastworld', G.worldName); } catch (e) { }
-    } catch (e) {
-      Chat.add('§cSave failed: ' + e.message);
+    // serialize NOW (the world may be torn down right after this call)
+    const json = JSON.stringify(data);
+    const name = G.worldName;
+    try { localStorage.setItem('wc_lastworld', name); } catch (e) { }
+    if (SaveStore.db) {
+      SaveStore.put(name, json, { seed: data.seed, mode: data.mode, t: Date.now() })
+        .then(() => { this._failNotified = false; })
+        .catch((e) => this._saveFailed(e));
+      return;
     }
+    try {
+      localStorage.setItem(this.keyFor(name), json);
+      const names = this.list();
+      if (!names.includes(name)) { names.push(name); localStorage.setItem('webcraft_worlds', JSON.stringify(names)); }
+      this._failNotified = false;
+    } catch (e) { this._saveFailed(e); }
   },
-  load(name) {
-    const raw = localStorage.getItem(this.keyFor(name));
+  _saveFailed(e) {
+    // QuotaExceededError (localStorage) / quota abort (IndexedDB): tell the
+    // player ONCE instead of spamming every autosave
+    if (!this._failNotified) {
+      this._failNotified = true;
+      const full = e && (e.name === 'QuotaExceededError' || e.code === 22 || e.name === 'NS_ERROR_DOM_QUOTA_REACHED');
+      Chat.add(full ? '§cSpeichern fehlgeschlagen: Browser-Speicher voll. Alte Welten löschen.' : '§cSave failed: ' + (e && e.message));
+    }
+    console.error('save failed:', e);
+  },
+  _parse(raw) {
     if (!raw) return null;
-    try { return JSON.parse(raw); } catch (e) { return null; }
+    try {
+      const d = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      return d && typeof d === 'object' && Number.isFinite(d.seed) ? d : null;
+    } catch (e) { console.error('load failed:', e); return null; }
+  },
+  _legacyLoad(name) {
+    try { return this._parse(localStorage.getItem(this.keyFor(name))); } catch (e) { return null; }
+  },
+  // async: resolves to the world data or null
+  load(name) {
+    if (SaveStore.db) return SaveStore.get(name).then((raw) => this._parse(raw)).catch((e) => { console.error('load failed:', e); return null; });
+    return Promise.resolve(this._legacyLoad(name));
   },
   delete(name) {
-    localStorage.removeItem(this.keyFor(name));
-    localStorage.setItem('webcraft_worlds', JSON.stringify(this.list().filter(n => n !== name)));
+    try { if (localStorage.getItem('wc_lastworld') === name) localStorage.removeItem('wc_lastworld'); } catch (e) { }
+    if (SaveStore.db) { SaveStore.remove(name).catch((e) => console.error('delete failed:', e)); return; }
+    try {
+      localStorage.removeItem(this.keyFor(name));
+      localStorage.setItem('webcraft_worlds', JSON.stringify(this.list().filter(n => n !== name)));
+    } catch (e) { console.error('delete failed:', e); }
+  },
+  // never silently overwrite an existing world with a new one of the same name
+  uniqueName(name) {
+    const names = new Set(this.list());
+    if (!names.has(name)) return name;
+    for (let i = 2; i < 1000; i++) if (!names.has(name + ' (' + i + ')')) return name + ' (' + i + ')';
+    return name + ' ' + Date.now();
+  },
+  // ask the browser not to evict our saves under storage pressure (MDN
+  // StorageManager.persist) — called from a user action
+  requestPersistence() {
+    try {
+      if (navigator.storage && navigator.storage.persisted) {
+        navigator.storage.persisted().then((p) => p || navigator.storage.persist()).catch(() => { });
+      }
+    } catch (e) { }
   },
 };
 
@@ -763,8 +961,23 @@ const Settings = {
   load() {
     try {
       const s = JSON.parse(localStorage.getItem('webcraft_settings') || '{}');
-      Object.assign(G.settings, s);
-      if (!G.settings.fpsCap) G.settings.fpsCap = '240';
+      if (s && typeof s === 'object') {
+        const defaults = { ...G.settings };
+        for (const k of Object.keys(defaults)) {
+          if (!(k in s)) continue;
+          const v = s[k], dv = defaults[k];
+          if (typeof dv === 'number' ? Number.isFinite(v) : typeof v === typeof dv) G.settings[k] = v;
+        }
+        // optional keys that have no default
+        if (Number.isFinite(s.resolution) && s.resolution > 0 && s.resolution <= 4) G.settings.resolution = s.resolution;
+        G.settings.renderDist = clamp(Math.round(G.settings.renderDist), 2, 16);
+        G.settings.fov = clamp(G.settings.fov, 30, 110);
+        G.settings.guiScale = clamp(Math.round(G.settings.guiScale), 1, 3);
+        G.settings.volume = clamp(G.settings.volume, 0, 1);
+        G.settings.music = clamp(G.settings.music, 0, 1);
+        G.settings.sensitivity = clamp(G.settings.sensitivity, .2, 3);
+      }
+      if (!['vsync', 'unlimited', '240', '120', '60', '30'].includes(G.settings.fpsCap)) G.settings.fpsCap = '240';
     } catch (e) { }
   },
   buildUI() {
@@ -917,7 +1130,7 @@ function updatePlayerCompass() {
   const norm = (a) => { let d = a; while (d > Math.PI) d -= Math.PI * 2; while (d < -Math.PI) d += Math.PI * 2; return d; };
   const hashHue = (str) => { let h = 0; for (let i = 0; i < str.length; i++) h = (h * 31 + str.charCodeAt(i)) | 0; return Math.abs(h) % 360; };
   for (const e of G.net.remotePlayers.values()) {
-    if (e.dead) continue;
+    if (e.dead || !G.net.isAvatarVisible(e)) continue;
     const dx = e.x - G.player.x, dz = e.z - G.player.z;
     if (Math.hypot(dx, dz) < 0.01) continue;
     const angleDeg = norm(Math.atan2(-dx, -dz) - G.player.yaw) * 180 / Math.PI;
@@ -965,6 +1178,7 @@ function quitToTitle() {
   G.world = null; G.player = null;
   G.entities = []; G.particles = [];
   DIM_WORLDS.clear();
+  if (G.renderer) G.renderer.clearAllChunkGL();
   showScreen('title-screen');
   document.exitPointerLock && document.exitPointerLock();
 }
@@ -974,7 +1188,8 @@ function newWorld(name, seedStr, mode, difficulty) {
   if (seedStr && seedStr.trim()) {
     seed = /^[+-]?\d+$/.test(seedStr.trim()) ? parseInt(seedStr.trim()) : hashStr(seedStr.trim());
   } else seed = (Math.random() * 2 ** 31) | 0;
-  G.worldName = name || 'New World';
+  G.worldName = SaveSystem.uniqueName(name || 'New World');
+  SaveSystem.requestPersistence();
   G.seed = seed >>> 0;
   G.gameMode = mode || 'survival';
   G.hardcore = mode === 'hardcore';
@@ -993,9 +1208,24 @@ function newWorld(name, seedStr, mode, difficulty) {
   startGame(null);
 }
 
+// async: the save comes from IndexedDB. Returns a promise → true if loaded.
 function loadWorld(name) {
-  const data = SaveSystem.load(name);
-  if (!data) return;
+  if (loadWorld._busy) return Promise.resolve(false);
+  loadWorld._busy = true;
+  showScreen('loading-screen');
+  $('loading-status').textContent = 'Loading world...';
+  return SaveSystem.load(name).then((data) => {
+    loadWorld._busy = false;
+    if (!data) {
+      showScreen('world-select-screen');
+      Chat.add('§cWelt konnte nicht geladen werden: ' + name);
+      return false;
+    }
+    loadWorldData(name, data);
+    return true;
+  }, (e) => { loadWorld._busy = false; console.error(e); showScreen('title-screen'); return false; });
+}
+function loadWorldData(name, data) {
   G.worldName = name;
   G.seed = data.seed;
   G.gameMode = data.mode;
@@ -1035,7 +1265,9 @@ function joinWorldFromHost(obj) {
   G.stats = { mined: 0, placed: 0, crafted: 0, kills: 0, deaths: 0, walked: 0, playedTicks: 0 };
   G._endInit = false; G._dragonDefeated = false;
   DIM_WORLDS.clear();
+  // nether/end edits are parked until the guest travels there
   G.dimEdits = {};
+  if (obj.dimEdits) for (const d of [1, 2]) if (obj.dimEdits[d] && obj.dimEdits[d].length) G.dimEdits[d] = obj.dimEdits[d];
   startGame(null, { edits: obj.edits || [] });
   // startGame's sync part has created the world — World's constructor
   // hardcodes time=6000, so the host's clock is adopted here
@@ -1050,6 +1282,8 @@ function startGame(savedPlayer, hostPayload) {
   $('loading-status').textContent = 'Generating world...';
   $('loading-bar-fill').style.width = '0%';
 
+  // a new world session never inherits the previous session's GPU meshes
+  if (G.renderer) G.renderer.clearAllChunkGL();
   G.world = new World(G.seed, G.dimension);
   if (G.dimEdits && G.dimEdits[G.dimension]) G.world.edits = new Map(G.dimEdits[G.dimension]);
   // guest join: the HOST's edits must be in the map BEFORE chunks generate
@@ -1235,7 +1469,7 @@ function refreshWorldList() {
   const names = SaveSystem.list();
   if (!names.length) mkEl('div', '', list, 'No saved worlds yet — create one below!').style.cssText = 'color:#999;font-size:13px;padding:8px;';
   for (const n of names) {
-    const d = SaveSystem.load(n);
+    const d = SaveSystem.meta(n);
     const entry = mkEl('div', 'world-entry', list);
     mkEl('div', 'we-name', entry, n);
     mkEl('div', 'we-meta', entry, d ? `${d.mode || 'survival'} · seed ${d.seed}` : '');
@@ -1285,16 +1519,68 @@ const Game = {
         this.last = now; this.acc = 0;
         for (let i = 0; i < 20; i++) this.tick();
         this.lastTickAt = now;
-        this.render(1, 0.016);
-        updatePlayerCompass(); // hidden tabs render via watchdog — HUD must update too
+        // a hidden document is never composited (HTML: rAF is suspended) —
+        // drawing there only burns GPU/CPU. Visible-but-throttled → draw.
+        if (!document.hidden) {
+          this.render(1, 0.016);
+          updatePlayerCompass();
+        }
       } catch (e) {
         console.error('watchdog frame:', e.message);
       }
     }, 50);
+    this._initBackgroundClock();
+  },
+
+  // Background simulation clock. Hidden pages get their main-thread timers
+  // throttled to 1/s and, after 5 min, to 1/min (Chrome "intensive wake-up
+  // throttling"; rAF is suspended entirely). A multiplayer client that stops
+  // ticking stops sending snapshots → the partner times it out → "I see you,
+  // you don't see me". A dedicated Worker's timer posts a message every 50 ms
+  // while the page is hidden; message events are not timer-throttled, so the
+  // 20 TPS simulation + network keep running. Rendering is skipped (nothing is
+  // composited while hidden). Falls back to the 900 ms watchdog if Workers
+  // are unavailable (CSP, very old browsers).
+  _initBackgroundClock() {
+    let worker = null;
+    try {
+      const src = 'let t=0;onmessage=(e)=>{clearInterval(t);t=0;if(e.data>0)t=setInterval(()=>postMessage(0),e.data);};';
+      worker = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
+    } catch (e) { console.warn('background clock unavailable:', e.message); return; }
+    this._bgWorker = worker;
+    worker.onmessage = () => this._backgroundStep();
+    worker.onerror = (e) => { console.warn('background clock error:', e.message); };
+    const sync = () => {
+      const hidden = document.visibilityState === 'hidden';
+      try { worker.postMessage(hidden ? DT * 1000 : 0); } catch (e) { }
+      if (!hidden) {
+        // back in the foreground: resume the rAF accumulator from NOW (no
+        // catch-up burst) and let peers snap to our current position
+        this.last = performance.now(); this.acc = 0;
+        if (G.net && G.net.mode !== null) G.net.markTeleport();
+      }
+    };
+    document.addEventListener('visibilitychange', sync);
+    sync();
+  },
+  _backgroundStep() {
+    if (this._stop || document.visibilityState !== 'hidden') return;
+    const now = performance.now();
+    if (!this.simShouldRun()) { this.last = now; this.acc = 0; this.lastTickAt = now; return; }
+    try {
+      this.acc += Math.min(2, Math.max(0, (now - this.last) / 1000));
+      this.last = now;
+      let steps = 0;
+      while (this.acc >= DT && steps < 40) { this.tick(); this.acc -= DT; steps++; }
+      if (steps === 40) this.acc = 0;
+      this.lastTickAt = now;
+    } catch (e) {
+      console.error('background tick:', e.message);
+    }
   },
   // single source of truth for "does the 20 TPS simulation run right now?"
   simShouldRun() {
-    if (G.state === 'playing' || G.state === 'container' || G.state === 'dead') return true;
+    if (G.state === 'playing' || G.state === 'container' || G.state === 'dead' || G.state === 'win') return true;
     // MC-authentic: in multiplayer the menu NEVER pauses the world (a server
     // keeps running) — only singleplayer freezes on ESC
     return G.state === 'paused' && !!G.net && G.net.mode !== null;
@@ -1312,9 +1598,11 @@ const Game = {
   frameInner(now) {
     // fps cap: vsync = rAF-paced with an ~90fps ceiling against uncapped rAF loops
     const cap = G.settings.fpsCap;
-    if (cap !== 'unlimited') {
-      const minFrame = cap === 'vsync' ? 11 : 1000 / parseFloat(cap);
-      if (now - this.lastRender < minFrame * 0.98) return;
+    if (cap !== 'unlimited' && cap !== 'vsync') {
+      const minFrame = 1000 / parseFloat(cap);
+      // tolerance of 1 ms absorbs rAF timestamp jitter so a cap equal to the
+      // display rate never drops every other frame
+      if (now - this.lastRender < minFrame - 1) return;
     }
     this.lastRender = now;
     // fps counter
@@ -1460,6 +1748,7 @@ const Game = {
   render(alpha, dt) {
     const p = G.player;
     if (!p) return;
+    if (G.renderer && G.renderer.contextLost) return; // GPU reset in progress
     // Kamera-Ruhe hinter Overlays (MC: mit offenem Menü/Tod steht die EIGENE
     // Sicht still — die Welt läuft im Multiplayer dahinter weiter). Läuft die
     // Player-Sim nicht (paused/dead/container), friert hurtTime > 0 ein und
@@ -1526,6 +1815,9 @@ const Game = {
       e.ry = lerp(e.py ?? e.y, e.y, alpha);
       e.rz = lerp(e.pz ?? e.z, e.z, alpha);
     }
+    // remote players: owned by Net, interpolated per FRAME from snapshots
+    if (G.net && G.net.mode !== null) G.net.prepareRender(performance.now());
+    else if (G.net) G.net.renderList.length = 0;
     // particles
     for (let i = G.particles.length - 1; i >= 0; i--) {
       const pt = G.particles[i];
@@ -1561,6 +1853,12 @@ function pumpTask(step) {
 // ---------- Boot ----------
 function boot() {
   try {
+    installEntitySync();
+    // open the save database early; refresh the list if it is already shown
+    SaveSystem.ready().then(() => {
+      const ws = document.getElementById('world-select-screen');
+      if (ws && ws.classList.contains('active')) refreshWorldList();
+    });
     Settings.load();
     document.documentElement.style.setProperty('--gui-scale', G.settings.guiScale);
     TEX.init();
@@ -1581,7 +1879,12 @@ function boot() {
     console.log('%cWebCraft booted — original engine, procedural assets.', 'color:#7bd44c');
   } catch (e) {
     console.error(e);
-    document.body.innerHTML = '<div style="color:#fff;font-family:monospace;padding:40px;background:#200;"><h2>Failed to start WebCraft</h2><pre>' + (e.stack || e.message) + '</pre><p>You need a browser with WebGL2 (Chrome/Edge/Firefox).</p></div>';
+    document.body.textContent = '';
+    const box = mkEl('div', '', document.body);
+    box.style.cssText = 'color:#fff;font-family:monospace;padding:40px;background:#200;';
+    mkEl('h2', '', box, 'Failed to start WebCraft');
+    mkEl('pre', '', box, String((e && (e.stack || e.message)) || e));
+    mkEl('p', '', box, 'You need a browser with WebGL2 (Chrome/Edge/Firefox).');
   }
 }
 
@@ -1619,15 +1922,27 @@ function setupMenus() {
   $('btn-resume').onclick = () => { SFX.playClick(); resumeGame(); };
   $('btn-save-quit').onclick = () => { SFX.playClick(); quitToTitle(); };
   $('btn-respawn').onclick = () => { SFX.playClick(); respawnPlayer(); };
-  $('btn-death-title').onclick = () => { SFX.playClick(); if (G.hardcore) SaveSystem.delete(G.worldName); quitToTitle(); };
-  $('btn-win-continue').onclick = () => { SFX.playClick(); showScreen(null); G.state = 'playing'; G._dragonDefeated = true; requestPointerLock(); };
+  $('btn-death-title').onclick = () => {
+    SFX.playClick();
+    // hardcore: delete, and make sure quitToTitle()'s save can't resurrect it
+    if (G.hardcore) { SaveSystem.delete(G.worldName); G.worldName = null; }
+    quitToTitle();
+  };
+  $('btn-win-continue').onclick = () => {
+    SFX.playClick();
+    $('win-screen').classList.remove('active');
+    showScreen(null);
+    if (G.state === 'win') G.state = (G.player && G.player.dead) ? 'dead' : 'playing';
+    G._dragonDefeated = true;
+    requestPointerLock();
+  };
 
   // multiplayer
   $('btn-multiplayer').onclick = () => { SFX.playClick(); showScreen('multiplayer-screen'); };
   $('btn-mp-back').onclick = () => { SFX.playClick(); showScreen('title-screen'); };
   $('btn-host-lan').onclick = () => {
     SFX.playClick();
-    G.net = new Net();
+    createNet();
     G.net.startBC(true);
     // internet mode: the room is ALSO reachable by code from other networks
     // via our relay server (guests join the same room over WebSockets)
@@ -1642,7 +1957,9 @@ function setupMenus() {
     const codeBox = mkEl('div', '', document.getElementById('multiplayer-screen'));
     codeBox.id = 'mp-code-display';
     codeBox.style.cssText = 'margin:10px auto;padding:12px 20px;background:#1a1a2e;border:3px solid #55ff55;outline:2px solid #000;width:fit-content;text-align:center;';
-    codeBox.innerHTML = '<div style="color:#55ff55;font-size:12px;">DEIN MULTIPLAYER-CODE</div><div style="color:#fff;font-size:34px;font-weight:bold;letter-spacing:8px;font-family:monospace;text-shadow:2px 2px 0 #000;">' + code + '</div><div style="color:#aaa;font-size:11px;">Gast: Multiplayer → Code eingeben</div>';
+    mkEl('div', '', codeBox, 'DEIN MULTIPLAYER-CODE').style.cssText = 'color:#55ff55;font-size:12px;';
+    mkEl('div', '', codeBox, code).style.cssText = 'color:#fff;font-size:34px;font-weight:bold;letter-spacing:8px;font-family:monospace;text-shadow:2px 2px 0 #000;';
+    mkEl('div', '', codeBox, 'Gast: Multiplayer → Code eingeben').style.cssText = 'color:#aaa;font-size:11px;';
     Chat.add('§aMultiplayer-Code: §f' + code);
     if (!$('new-world-name').value) $('new-world-name').value = 'LAN World';
     const name = $('new-world-name').value.trim() || 'LAN World';
@@ -1651,19 +1968,25 @@ function setupMenus() {
     // or create a fresh one on first ever launch
     if (G.state === 'title') {
       const last = (() => { try { return localStorage.getItem('wc_lastworld'); } catch (e) { return null; } })();
-      if (last && SaveSystem.list().includes(last)) {
-        loadWorld(last);
-        Chat.add('§aWelt §f' + last + ' §ageladen — weiter geht\'s!');
-      } else {
-        newWorld(name, $('new-world-seed').value, $('mp-host-mode').value, $('mp-host-difficulty').value);
-      }
+      const hostNet = G.net;
+      SaveSystem.ready().then(() => {
+        if (G.net !== hostNet || G.state !== 'title') return;
+        if (last && SaveSystem.list().includes(last)) {
+          loadWorld(last).then((ok) => {
+            if (ok) Chat.add('§aWelt §f' + last + ' §ageladen — weiter geht\'s!');
+            else newWorld(name, $('new-world-seed').value, $('mp-host-mode').value, $('mp-host-difficulty').value);
+          });
+        } else {
+          newWorld(name, $('new-world-seed').value, $('mp-host-mode').value, $('mp-host-difficulty').value);
+        }
+      });
     }
   };
   // "Im selben Browser beitreten": no code needed — listen on the shared LAN
   // discovery channel and hop onto whatever host announces itself there
   $('btn-join-auto').onclick = () => {
     SFX.playClick();
-    G.net = new Net();
+    createNet();
     G.net.startBC(false, '');
     if (G.state === 'title') {
       showScreen('loading-screen');
@@ -1679,7 +2002,7 @@ function setupMenus() {
       if (nl) { mkEl('div', 'err', nl, 'Erst einen Raum-Code eingeben — der Host sieht ihn als grünes Banner oben!'); nl.scrollTop = nl.scrollHeight; }
       return;
     }
-    G.net = new Net();
+    createNet();
     G.net.startBC(false, code);
     // internet mode: the SAME code joins over the relay from other networks —
     // both transports run in parallel; the message dedup removes doubles
@@ -1699,12 +2022,12 @@ function setupMenus() {
   $('btn-rtc-host').onclick = async () => {
     SFX.playClick();
     if (G.state === 'title') newWorld($('new-world-name').value || 'P2P World', $('new-world-seed').value, 'survival');
-    G.net = new Net();
+    createNet();
     await G.net.startRTC(true);
   };
   $('btn-rtc-join').onclick = async () => {
     SFX.playClick();
-    G.net = new Net();
+    createNet();
     await G.net.startRTC(false);
     G.net.log('Invite-Code des Hosts unten einfügen und Übernehmen drücken.');
   };
@@ -1719,14 +2042,20 @@ function setupMenus() {
   };
   $('btn-sdp-copy').onclick = () => {
     SFX.playClick();
-    $('sdp-area').select();
-    document.execCommand && document.execCommand('copy');
+    const area = $('sdp-area');
+    area.select();
+    const text = area.value;
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(text).catch(() => { G.net && G.net.log('Kopieren nicht erlaubt — bitte Strg+C nutzen.', true); });
+    } else {
+      G.net && G.net.log('Zwischenablage nicht verfügbar (kein HTTPS) — bitte Strg+C nutzen.', true);
+    }
   };
   $('btn-ws-connect').onclick = () => {
     SFX.playClick();
     const url = $('ws-relay-url').value.trim();
     if (!url) return;
-    G.net = new Net();
+    createNet();
     G.net.connectWS(url);
     if (G.state === 'title') newWorld($('new-world-name').value || 'Relay World', $('new-world-seed').value, 'survival');
   };
@@ -1745,8 +2074,20 @@ getWorldFor = function (dim) {
   return w;
 };
 
-window.addEventListener('beforeunload', () => { SaveSystem.save(); if (G.net) G.net.shutdown(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden' && G.state !== 'title' && G.state !== 'loading') SaveSystem.save();
+});
+window.addEventListener('pagehide', () => { if (G.state !== 'title' && G.state !== 'loading') SaveSystem.save(); });
 // pagehide fires more reliably than beforeunload on tab close — the 'left'
 // message must reach the other players so they despawn the avatar instantly
 window.addEventListener('pagehide', () => { if (G.net) G.net.shutdown(); });
+// back/forward-cache restore: pagehide already closed the multiplayer session
+// (web.dev bfcache guidance: close connections on pagehide, reopen on pageshow)
+// — return to the title instead of leaving a silently disconnected world
+window.addEventListener('pageshow', (ev) => {
+  if (ev.persisted && G.net && G.net.mode === null && G.state !== 'title') {
+    quitToTitle();
+    Chat.add('§eMultiplayer-Sitzung wurde beim Verlassen der Seite beendet — bitte neu beitreten.');
+  }
+});
 boot();

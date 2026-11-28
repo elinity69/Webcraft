@@ -210,6 +210,25 @@ function mkEl(tag, cls, parent, text) {
   return e;
 }
 
+// ---------- Tile-entity keys (dimension-scoped) ----------
+// The comment on G.tileEntities always promised "dim:x,y,z", but every call
+// site built a bare "x,y,z" — a furnace in the Nether and a chest at the same
+// coordinates in the Overworld shared ONE state (items appeared in the wrong
+// container, signs rendered in the wrong dimension). Overworld keys stay
+// "x,y,z" so existing saves load unchanged; other dimensions get "d|x,y,z".
+function teKey(x, y, z, dim) {
+  const d = dim === undefined ? (G.dimension | 0) : (dim | 0);
+  const base = x + ',' + y + ',' + z;
+  return d ? d + '|' + base : base;
+}
+function teKeyParse(k) {
+  const s = String(k);
+  const bar = s.indexOf('|');
+  const dim = bar < 0 ? 0 : (parseInt(s.slice(0, bar), 10) | 0);
+  const [x, y, z] = s.slice(bar + 1).split(',').map(Number);
+  return { dim, x, y, z };
+}
+
 // ---------- Difficulty (MC values from the Minecraft Wiki) ----------
 // Mob attack damage scales with difficulty: e.g. zombie melee easy 2.5 HP,
 // normal 3.5 HP, hard 5.25 HP → factors 0.714 / 1 / 1.5. Peaceful: no hostile

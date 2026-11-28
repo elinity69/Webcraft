@@ -282,36 +282,133 @@ class Renderer {
     this.invVP = M4.identity();
     this._tmp = M4.identity(); this._tmp2 = M4.identity();
     this.chunksGL = new Map(); // key -> {vao, vbo, ibo, count} x2
+    this._initResizeTracking();
     this.resize();
-    window.addEventListener('resize', () => this.resize());
+    this._initContextLoss();
+  }
+
+  // ---- GPU context loss (Khronos "HandlingContextLost" / MDN best practices):
+  // a driver reset, GPU-process crash or memory pressure invalidates every GL
+  // object. preventDefault() on webglcontextlost is REQUIRED for the browser
+  // to ever fire webglcontextrestored; on restore all GL state is rebuilt and
+  // every chunk is re-meshed. Listeners are installed once per canvas.
+  _initContextLoss() {
+    this.contextLost = false;
+    const canvas = this.canvas;
+    if (canvas.__wcLossHooked) return;
+    canvas.__wcLossHooked = true;
+    canvas.addEventListener('webglcontextlost', (ev) => {
+      ev.preventDefault();
+      if (G.renderer) G.renderer.contextLost = true;
+      console.warn('[gl] WebGL context lost — waiting for restore');
+    }, false);
+    canvas.addEventListener('webglcontextrestored', () => {
+      console.warn('[gl] WebGL context restored — rebuilding GPU resources');
+      try {
+        G.renderer = new Renderer(canvas);
+        const worlds = [G.world, ...(typeof DIM_WORLDS !== 'undefined' ? DIM_WORLDS.values() : [])];
+        for (const w of worlds) if (w && w.chunks) for (const c of w.chunks.values()) c.dirty = true;
+      } catch (e) {
+        console.error('[gl] restore failed:', e);
+      }
+    }, false);
+  }
+
+  // ---- canvas sizing (MDN "WebGL best practices" → ResizeObserver with
+  // device-pixel-content-box; never read layout every frame). The backing
+  // store is only touched when the size really changed — resizing a canvas
+  // clears it and reallocates the default framebuffer.
+  _initResizeTracking() {
+    this._cssW = window.innerWidth; this._cssH = window.innerHeight;
+    this._devW = 0; this._devH = 0;
+    this._sizeKey = '';
+    const onWin = () => { if (!this._ro) { this._cssW = window.innerWidth; this._cssH = window.innerHeight; } this._sizeKey = ''; };
+    window.addEventListener('resize', onWin);
+    if (typeof ResizeObserver !== 'undefined') {
+      this._ro = new ResizeObserver((entries) => {
+        const en = entries[entries.length - 1];
+        const cb = en.contentBoxSize && (en.contentBoxSize[0] || en.contentBoxSize);
+        if (cb && cb.inlineSize) { this._cssW = cb.inlineSize; this._cssH = cb.blockSize; }
+        else { this._cssW = en.contentRect.width; this._cssH = en.contentRect.height; }
+        const dp = en.devicePixelContentBoxSize && en.devicePixelContentBoxSize[0];
+        if (dp) { this._devW = dp.inlineSize; this._devH = dp.blockSize; } else { this._devW = this._devH = 0; }
+        this._sizeKey = ''; // apply on the next frame (not inside the observer)
+      });
+      try { this._ro.observe(this.canvas, { box: 'device-pixel-content-box' }); }
+      catch (e) { this._ro.observe(this.canvas, { box: 'content-box' }); }
+    }
+  }
+
+  // one reusable scratch for all per-frame vertex streams. WebGL2's
+  // bufferData(target, view, usage, srcOffset, length) uploads a prefix
+  // without creating a new typed array (zero GC pressure); STREAM_DRAW is the
+  // GLES 3.0 usage hint for "specified once, drawn once".
+  streamUpload(verts) {
+    const n = verts.length;
+    let f = this._streamF32;
+    if (!f || f.length < n) {
+      let cap = f ? f.length : 65536;
+      while (cap < n) cap *= 2;
+      f = this._streamF32 = new Float32Array(cap);
+    }
+    if (verts instanceof Float32Array) f.set(verts);
+    else for (let i = 0; i < n; i++) f[i] = verts[i];
+    this.gl.bufferData(this.gl.ARRAY_BUFFER, f, this.gl.STREAM_DRAW, 0, n);
   }
 
   resize() {
-    const dpr = Math.min(window.devicePixelRatio || 1, G.settings.resolution ? G.settings.resolution : 1);
-    const w = Math.floor(window.innerWidth * dpr), h = Math.floor(window.innerHeight * dpr);
-    if (this.canvas.width !== w || this.canvas.height !== h) {
-      this.canvas.width = w; this.canvas.height = h;
+    const devDpr = window.devicePixelRatio || 1;
+    const scale = Math.min(devDpr, G.settings.resolution ? G.settings.resolution : 1);
+    const key = scale + '|' + devDpr + '|' + this._cssW + 'x' + this._cssH + '|' + this._devW + 'x' + this._devH;
+    if (key !== this._sizeKey) {
+      this._sizeKey = key;
+      let w, h;
+      // exact device pixels when rendering at full DPR (no moiré from
+      // rounding non-integer DPRs); otherwise the user's render scale
+      if (this._devW && scale >= devDpr) { w = this._devW; h = this._devH; }
+      else { w = Math.max(1, Math.round(this._cssW * scale)); h = Math.max(1, Math.round(this._cssH * scale)); }
+      if (this.canvas.width !== w || this.canvas.height !== h) {
+        this.canvas.width = w; this.canvas.height = h;
+      }
+      this._vpW = w; this._vpH = h;
+      this.aspect = w / Math.max(1, h);
     }
-    this.gl.viewport(0, 0, w, h);
-    this.aspect = w / Math.max(1, h);
+    this.gl.viewport(0, 0, this._vpW, this._vpH);
   }
 
+  // MDN WebGL best practices: don't query COMPILE_STATUS (a synchronous GPU
+  // round-trip) — check LINK_STATUS and read the shader logs only on failure
   mkProg(vs, fs) {
     const gl = this.gl;
     const compile = (type, src) => {
       const s = gl.createShader(type);
       gl.shaderSource(s, src); gl.compileShader(s);
-      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error('Shader: ' + gl.getShaderInfoLog(s));
       return s;
     };
     const p = gl.createProgram();
-    gl.attachShader(p, compile(gl.VERTEX_SHADER, vs));
-    gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+    const v = compile(gl.VERTEX_SHADER, vs), f = compile(gl.FRAGMENT_SHADER, fs);
+    gl.attachShader(p, v);
+    gl.attachShader(p, f);
     gl.linkProgram(p);
-    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error('Link: ' + gl.getProgramInfoLog(p));
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+      const log = (gl.getShaderInfoLog(v) || '') + (gl.getShaderInfoLog(f) || '') + (gl.getProgramInfoLog(p) || '');
+      throw new Error('Shader/Link: ' + log);
+    }
+    // shader objects are no longer needed once linked
+    gl.detachShader(p, v); gl.detachShader(p, f);
+    gl.deleteShader(v); gl.deleteShader(f);
     return p;
   }
-  U(prog, name) { return this.gl.getUniformLocation(prog, name); }
+  // uniform locations are stable for a linked program's lifetime (WebGL spec)
+  // — cache them instead of a string lookup on ~100 call sites every frame
+  U(prog, name) {
+    const cache = this._uCache || (this._uCache = new Map());
+    let m = cache.get(prog);
+    if (!m) { m = new Map(); cache.set(prog, m); }
+    let loc = m.get(name);
+    if (loc === undefined) { loc = this.gl.getUniformLocation(prog, name); m.set(name, loc); }
+    return loc;
+  }
 
   uploadChunkMesh(key, mesh, which) {
     const gl = this.gl;
@@ -341,6 +438,12 @@ class Renderer {
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mesh.idx, gl.DYNAMIC_DRAW);
     slot.count = mesh.count;
     gl.bindVertexArray(null);
+  }
+
+  // free every chunk mesh (world switch / quit) — GPU buffers are not garbage
+  // collected with their JS wrappers in any timely way (WebGL spec: delete*)
+  clearAllChunkGL() {
+    for (const key of [...this.chunksGL.keys()]) this.removeChunkGL(key);
   }
 
   removeChunkGL(key) {
@@ -582,9 +685,16 @@ class Renderer {
     if (!this.signTexCache) this.signTexCache = new Map();
     let any = false;
     const verts = [];
+    // textures in the SAME order as the quads — the old second pass re-walked
+    // G.tileEntities without the distance/dimension filter, so as soon as one
+    // sign was > 48 blocks away every following sign got the wrong text
+    const drawTex = this._signDraw || (this._signDraw = []);
+    drawTex.length = 0;
+    const curDim = G.dimension | 0;
     for (const [key, te] of G.tileEntities) {
       if (te.type !== 'sign' || !te.lines || (!te.lines[0] && !te.lines[1])) continue;
-      const [x, y, z] = key.split(',').map(Number);
+      const { dim, x, y, z } = teKeyParse(key);
+      if (dim !== curDim) continue;
       const dist = Math.hypot(x + .5 - cam.x, y - cam.y, z + .5 - cam.z);
       if (dist > 48) continue;
       // texture (cached by content)
@@ -622,7 +732,17 @@ class Renderer {
       const uvq = [[0, 0], [1, 0], [1, 1], [0, 1]]; // bottom vertices → canvas bottom (text upright)
       const Q = [p0, p1, p2, p3];
       for (const i of [0, 1, 2, 2, 3, 0]) verts.push(Q[i][0], Q[i][1], Q[i][2], uvq[i][0], uvq[i][1], 1, 1, 1, 0);
+      drawTex.push(tex);
       any = true;
+    }
+    // GPU texture GC: textures of signs that no longer exist (broken, other
+    // world) were never deleted — a slow VRAM leak. Sweep ~once per second.
+    if ((this._signGcT = (this._signGcT || 0) + 1) >= 60) {
+      this._signGcT = 0;
+      for (const [k, tex] of this.signTexCache) {
+        const te = G.tileEntities.get(k);
+        if (!te || te.type !== 'sign') { gl.deleteTexture(tex); this.signTexCache.delete(k); }
+      }
     }
     if (!any || !verts.length) return;
     gl.useProgram(this.progChunk);
@@ -651,19 +771,11 @@ class Renderer {
     }
     gl.bindVertexArray(this.signVAO);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.signBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.DYNAMIC_DRAW);
+    this.streamUpload(verts);
     // one texture per sign → draw sequentially with binds
-    const stride = 9 * 6; // 6 verts per sign (2 tris)
-    const signs = Math.floor(verts.length / stride);
-    let idx = 0;
-    for (const [key, te] of G.tileEntities) {
-      if (idx >= signs) break;
-      if (te.type !== 'sign' || !te.lines || (!te.lines[0] && !te.lines[1])) continue;
-      const tex = this.signTexCache.get(key);
-      if (!tex) continue;
-      gl.bindTexture(gl.TEXTURE_2D, tex);
+    for (let idx = 0; idx < drawTex.length; idx++) {
+      gl.bindTexture(gl.TEXTURE_2D, drawTex[idx]);
       gl.drawArrays(gl.TRIANGLES, idx * 6, 6);
-      idx++;
     }
     gl.bindVertexArray(null);
     gl.enable(gl.DEPTH_TEST);
@@ -714,7 +826,7 @@ class Renderer {
     gl.bindTexture(gl.TEXTURE_2D, this.atlasTex);
     gl.bindVertexArray(this.crackVAO);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.crackBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.DYNAMIC_DRAW);
+    this.streamUpload(verts);
     gl.uniformMatrix4fv(this.U(this.progChunk, 'uProj'), false, this.proj);
     gl.uniformMatrix4fv(this.U(this.progChunk, 'uView'), false, this.view);
     gl.uniform1f(this.U(this.progChunk, 'uDayLight'), 1);
@@ -739,7 +851,10 @@ class Renderer {
     const gl = this.gl;
     // 1. Render untextured box entities (mobs, boats, carts, arrows, XP orbs, crystals)
     const verts = [];
-    for (const e of G.entities) {
+    const remotes = (G.net && G.net.renderList) || [];
+    const nLocal = G.entities.length;
+    for (let ei = 0; ei < nLocal + remotes.length; ei++) {
+      const e = ei < nLocal ? G.entities[ei] : remotes[ei - nLocal];
       if (!e.renderParts || (e.dead && e.deathTime > 20)) continue;
       if (!Number.isFinite(e.rx) || !Number.isFinite(e.ry) || !Number.isFinite(e.rz)) continue;
       const dist = Math.hypot(e.rx - cam.x, e.ry - cam.y, e.rz - cam.z);
@@ -777,7 +892,7 @@ class Renderer {
       gl.disable(gl.CULL_FACE);
       gl.bindVertexArray(this.entVAO);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.entBuf);
-      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.DYNAMIC_DRAW);
+      this.streamUpload(verts);
       gl.drawArrays(gl.TRIANGLES, 0, verts.length / 7);
       gl.enable(gl.CULL_FACE);
       gl.bindVertexArray(null);
@@ -924,7 +1039,7 @@ class Renderer {
 
       if (atlasVerts.length > 0) {
         gl.bindTexture(gl.TEXTURE_2D, this.atlasTex);
-        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(atlasVerts), gl.DYNAMIC_DRAW);
+        this.streamUpload(atlasVerts);
         gl.drawArrays(gl.TRIANGLES, 0, atlasVerts.length / 9);
       }
 
@@ -951,7 +1066,7 @@ class Renderer {
             }
           }
         }
-        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(sVerts), gl.DYNAMIC_DRAW);
+        this.streamUpload(sVerts);
         gl.drawArrays(gl.TRIANGLES, 0, sVerts.length / 9);
       }
 
@@ -997,7 +1112,7 @@ class Renderer {
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.disable(gl.CULL_FACE);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.DYNAMIC_DRAW);
+    this.streamUpload(verts);
     gl.drawArrays(gl.TRIANGLES, 0, verts.length / 7);
     gl.enable(gl.CULL_FACE);
     gl.disable(gl.BLEND);
@@ -1080,7 +1195,7 @@ class Renderer {
       gl.uniformMatrix4fv(this.U(this.progEntity, 'uModel'), false, model);
       gl.bindVertexArray(this.entVAO);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.entBuf);
-      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.DYNAMIC_DRAW);
+      this.streamUpload(verts);
       gl.disable(gl.CULL_FACE);
       gl.drawArrays(gl.TRIANGLES, 0, verts.length / 7);
       gl.enable(gl.CULL_FACE);
@@ -1139,7 +1254,7 @@ class Renderer {
     gl.bindTexture(gl.TEXTURE_2D, this.atlasTex);
     gl.bindVertexArray(this.crackVAO);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.crackBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.DYNAMIC_DRAW);
+    this.streamUpload(verts);
     gl.disable(gl.CULL_FACE);
     gl.drawArrays(gl.TRIANGLES, 0, verts.length / 9);
     gl.enable(gl.CULL_FACE);
@@ -1238,7 +1353,7 @@ class Renderer {
     }
     gl.bindVertexArray(this.crackVAO);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.crackBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.DYNAMIC_DRAW);
+    this.streamUpload(verts);
     gl.disable(gl.CULL_FACE);
     gl.drawArrays(gl.TRIANGLES, 0, verts.length / 9);
     gl.enable(gl.CULL_FACE);

@@ -31,6 +31,7 @@ function TeleportPlayer(x, y, z) {
   const solidAt = (yy) => { const id = w.getBlock(Math.floor(x), yy, Math.floor(z)); return id > 0 && BLOCKS[id].solid; };
   while (sy < WORLD_H - 2 && !solidAt(sy)) sy++;
   if (solidAt(sy)) p.y = sy + 1.01;
+  if (G.net && G.net.mode !== null) G.net.markTeleport();
 }
 
 function TeleportDimension(targetDim, fromX, fromZ) {
@@ -43,6 +44,19 @@ function TeleportDimension(targetDim, fromX, fromZ) {
   else if (G.dimension === 1 && targetDim === 0) { tx = Math.floor(fromX * 8); tz = Math.floor(fromZ * 8); }
 
   const oldWorld = G.world;
+  const oldDim = G.dimension;
+  // keep the world we leave: it was never stored, so returning from the
+  // Nether rebuilt the Overworld from the stale save-time edit list — every
+  // block placed/broken this session was gone (and missing from the next save)
+  if (oldWorld) {
+    DIM_WORLDS.set(oldDim, oldWorld);
+    // its chunk meshes are not drawn while we're away: free the GPU buffers
+    // (they leaked before) and mark the chunks for a remesh on return
+    for (const [key, c] of oldWorld.chunks) {
+      if (G.renderer) G.renderer.removeChunkGL(key + ':' + oldDim);
+      c.dirty = true;
+    }
+  }
   // swap world
   G.world = getWorldFor(targetDim);
   G.dimension = targetDim;
@@ -82,8 +96,10 @@ function TeleportDimension(targetDim, fromX, fromZ) {
   p.vx = p.vy = p.vz = 0;
   p.fallDistance = 0;
   p.portalTime = -40; // grace period
+  if (G.net && G.net.mode !== null) G.net.markTeleport();
 
-  // clear entities (they belong to the old dimension); re-init dragon if End
+  // clear entities (they belong to the old dimension); re-init dragon if End.
+  // Remote player avatars are NOT in G.entities (owned by Net) — unaffected.
   G.entities.length = 0;
   G.particles.length = 0;
   if (targetDim === 2) setupEndFight();
@@ -135,6 +151,9 @@ function setupEndFight() {
   // ensure center island is generated
   for (let cx = -4; cx <= 4; cx++) for (let cz = -4; cz <= 4; cz++) G.world.ensureChunk(cx, cz);
   if (G._endInit) return;
+  // the dragon & crystals are entities of the End's entity authority — a
+  // guest arriving later must not spawn a second dragon
+  if (G.net && G.net.mode !== null && !EntSync.isAuthority(2)) return;
   G._endInit = true;
   // crystals on the 10 pillars
   for (let p = 0; p < 10; p++) {

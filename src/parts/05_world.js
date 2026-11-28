@@ -102,7 +102,9 @@ class World {
         if (te.type === 'village') {
           // spawn residents once per village
           if (!G.spawnedVillages) G.spawnedVillages = new Set();
-          if (!G.spawnedVillages.has(wk)) {
+          // villagers are entities: only the dimension's entity authority spawns
+          // them (every client spawning its own = duplicated villagers)
+          if (!G.spawnedVillages.has(wk) && (!G.net || G.net.mode === null || EntSync.isAuthority())) {
             G.spawnedVillages.add(wk);
             for (let v = 0; v < (te.villagers || 2); v++) {
               const vil = spawnEntity('villager', te.x + .5 + (rand() - .5) * 3, te.y + 1, te.z + .5 + (rand() - .5) * 3);
@@ -111,7 +113,8 @@ class World {
           }
           continue;
         }
-        if (!G.tileEntities.has(wk)) G.tileEntities.set(wk, { type: 'chest', items: te.items.map(o => ({ id: I[o.item] !== undefined ? I[o.item] : 0, count: o.count })) });
+        const tk = teKey(te.x, te.y, te.z, this.dim);
+        if (!G.tileEntities.has(tk)) G.tileEntities.set(tk, { type: 'chest', items: te.items.map(o => ({ id: I[o.item] !== undefined ? I[o.item] : 0, count: o.count })) });
       }
       // initial skylight fill
       this.initChunkLight(c);

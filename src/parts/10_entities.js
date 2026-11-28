@@ -317,10 +317,11 @@ class Entity {
     if (attacker === G.player) {
       G.stats.kills++;
       Advancements.onKill(!!d.hostile);
-    }
+    } else if (attacker && attacker.isProxy) attacker.onKill(!!d.hostile);
     if (d.dragon) {
       spawnXPOrbs(this.x, this.y + 1, this.z, 120);
       WinDragonFight();
+      if (G.net && G.net.mode !== null) G.net.sendAll({ t: 'ewin', dim: G.dimension | 0 });
     }
     if (d.wither) {
       spawnXPOrbs(this.x, this.y + 1, this.z, 100);
@@ -332,8 +333,13 @@ class Entity {
 
   tick() {
     this.age++;
-    // remote players are driven entirely by snapshot interpolation (Net.tick)
+    // remote players / replicas are driven entirely by snapshots (Net / EntSync)
     if (this.noAI) { this.px = this.x; this.py = this.y; this.pz = this.z; return; }
+    // a vehicle steered by a remote rider is simulated on the rider's client
+    if (this.netOwner) {
+      if (G.net && G.net.mode !== null && G.net.remotePlayers.has(this.netOwner)) return;
+      this.netOwner = null;
+    }
     this.yawO = this.yaw; // kept for the render-alpha yaw interpolation
     if (this.attackCD > 0) this.attackCD--; // unified cooldown (MC: 20 ticks = 1 s between melee hits)
     if (this.hurtTime > 0) this.hurtTime--;
@@ -358,7 +364,7 @@ class Entity {
   tickWitherSkull() {
     this.vy -= 0.01;
     const id = G.world.getBlock(Math.floor(this.x + this.vx * DT * 3), Math.floor(this.y + this.vy * DT * 3), Math.floor(this.z + this.vz * DT * 3));
-    const p = G.player;
+    const p = nearestPlayer(this); // local player or a remote player's proxy (multiplayer)
     let hit = (id > 0 && BLOCKS[id].solid);
     if (!hit && p && !p.dead) {
       if (Math.hypot(p.x - this.x, p.y + 1 - this.y, p.z - this.z) < 1.3) hit = true;
@@ -455,7 +461,7 @@ class Entity {
     // ItemEntity.playerTouch only collects when pickupDelay == 0. Vanilla has
     // NO magnetic attraction — the old 3.5-radius magnet pulled a freshly
     // dropped stack straight back into the player.
-    const p = G.player;
+    const p = nearestPlayer(this); // local player or a remote player's proxy (multiplayer)
     if (p && !p.dead && p.gameMode !== 'spectator' && this.pickupDelay === 0) {
       const inX = Math.abs(this.x - p.x) < 1.3 + 0.125;
       const inZ = Math.abs(this.z - p.z) < 1.3 + 0.125;
@@ -472,7 +478,7 @@ class Entity {
     this.physics(.04);
     this.vx *= .9; this.vz *= .9;
     if (this.age > 6000) { this.dead = true; return; }
-    const p = G.player;
+    const p = nearestPlayer(this); // local player or a remote player's proxy (multiplayer)
     if (p && !p.dead) {
       const dx = p.x - this.x, dy = (p.y + .8) - this.y, dz = p.z - this.z;
       const d = Math.hypot(dx, dy, dz);
@@ -484,7 +490,7 @@ class Entity {
   tickArrow() {
     if (this.inGround) {
       this.age++;
-      const p = G.player;
+      const p = nearestPlayer(this); // local player or a remote player's proxy (multiplayer)
       if (p && !p.dead && this.age > 20 && Math.hypot(p.x - this.x, p.y + 1 - this.y, p.z - this.z) < 1.2) {
         if (p.addItem(I.arrow, 1) === 0) { this.dead = true; SFX.playPop(); }
       }
@@ -514,7 +520,7 @@ class Entity {
         }
       }
       // player hit
-      const p = G.player;
+      const p = nearestPlayer(this); // local player or a remote player's proxy (multiplayer)
       if (p && !p.dead && this.owner !== p && this.x > p.x - .4 && this.x < p.x + .4 && this.y > p.y && this.y < p.y + 1.9 && this.z > p.z - .4 && this.z < p.z + .4) {
         const ad = mobDmg(Math.max(1, Math.round(speed)));
         if (ad > 0) p.damage(ad, 'arrow:' + this.type);
@@ -549,7 +555,7 @@ class Entity {
         if (owner === G.player) {
           TeleportPlayer(this.x, this.y + .5, this.z);
           G.player.damage(5, 'pearl');
-        }
+        } else if (owner && owner.isProxy) owner.teleport(this.x, this.y + .5, this.z, 5);
       } else if (this.type === 'xp_bottle') {
         spawnParticles(this.x, this.y, this.z, 12, [0.35, 0.75, 1.0], true);
         SFX.playBreak('glass');
@@ -567,7 +573,7 @@ class Entity {
   tickFireball() {
     this.vy -= .01;
     const id = G.world.getBlock(Math.floor(this.x + this.vx * DT), Math.floor(this.y + this.vy * DT), Math.floor(this.z + this.vz * DT));
-    const p = G.player;
+    const p = nearestPlayer(this); // local player or a remote player's proxy (multiplayer)
     let hitP = false;
     if (p && !p.dead) {
       const d = Math.hypot(p.x - this.x, p.y + 1 - this.y, p.z - this.z);
@@ -629,11 +635,12 @@ class Entity {
 
   tickMob() {
     const d = this.def;
-    const p = G.player;
+    const p = nearestPlayer(this); // local player or a remote player's proxy (multiplayer)
     // ambient sounds
     if (d.sound && --this.soundCD <= 0) {
       this.soundCD = randInt(150, 500);
-      const dist = p ? Math.hypot(p.x - this.x, p.y - this.y, p.z - this.z) : 999;
+      const lp = G.player;
+      const dist = lp ? Math.hypot(lp.x - this.x, lp.y - this.y, lp.z - this.z) : 999;
       if (dist < 18) SFX.playMobSound(d.sound);
     }
     // burning in daylight
@@ -708,7 +715,8 @@ class Entity {
     // exceeds the follow range, or when it stayed unseen for 60 ticks
     // (unseenMemoryTicks) — that is how a zombie keeps chasing briefly around
     // a corner but forgets you for real.
-    const targetable = d.hostile && p && !p.dead && G.gameMode !== 'creative' && G.gameMode !== 'spectator';
+    const tgm = p ? (p.gameMode || G.gameMode) : G.gameMode;
+    const targetable = d.hostile && p && !p.dead && tgm !== 'creative' && tgm !== 'spectator';
     if (targetable) {
       const fr = d.followRange || 16; // REA Mob.createMobAttributes default
       if (!this._target) {
@@ -1388,6 +1396,9 @@ function villagerRestock(v) {
 const SpawnSystem = {
   timer: 0,
   tick() {
+    // multiplayer: only the dimension's entity authority spawns/despawns
+    // (every client spawning its own mobs = everyone saw different mobs)
+    if (G.net && G.net.mode !== null && !EntSync.isAuthority()) return;
     const p0 = G.player;
     // 1:1 MC peaceful difficulty: hostile mobs are removed the SAME TICK they
     // exist — this must run every tick, not inside the once-per-second spawn
@@ -1407,22 +1418,28 @@ const SpawnSystem = {
       if (e.def.hostile && !e.def.dragon) hostiles++;
       else if (e.def.passive) passives++;
     }
+    // MC: mob caps scale with the number of players (chunks in range)
+    const players = worldPlayers();
+    const np = Math.max(1, players.length);
+    const sp = players[(rand() * players.length) | 0] || p; // spread attempts over all players
     const isNight = !isDaytime();
     // hostile spawn attempts — MC spreads spawns out (packs over time, most
     // attempts fail on light/space): 2 attempts per second-cycle, caps scaled
     // by difficulty so Easy never floods the night. Peaceful never spawns.
-    const hostileCap = isNight ? (G.difficulty === 'easy' ? 8 : G.difficulty === 'hard' ? 16 : 12) : 4;
+    const hostileCap = (isNight ? (G.difficulty === 'easy' ? 8 : G.difficulty === 'hard' ? 16 : 12) : 4) * np;
     if (G.difficulty !== 'peaceful' && hostiles < hostileCap && G.dimension === 0) {
-      for (let i = 0; i < 2; i++) this.trySpawn(p, true);
+      for (let i = 0; i < 2; i++) this.trySpawn(sp, true);
     }
     if (G.dimension === 1) {
-      if (G.difficulty !== 'peaceful' && hostiles < 6) for (let i = 0; i < 2; i++) this.trySpawnNether(p);
+      if (G.difficulty !== 'peaceful' && hostiles < 6 * np) for (let i = 0; i < 2; i++) this.trySpawnNether(sp);
     }
-    if (passives < 12 && G.dimension === 0) this.trySpawn(p, false);
-    // despawn far mobs
+    if (passives < 12 * np && G.dimension === 0) this.trySpawn(sp, false);
+    // despawn far mobs — distance to the NEAREST player (a mob next to a guest
+    // was despawned because it was far from the host)
     for (const e of G.entities) {
-      if (e.dead || !e.def.model || e.def.dragon || e.def.noDespawn) continue;
-      const d = Math.hypot(e.x - p.x, e.z - p.z);
+      if (e.dead || e.replica || !e.def || !e.def.model || e.def.dragon || e.def.noDespawn || e.noDespawn || e.isRemotePlayer) continue;
+      let d = Infinity;
+      for (const q of players) d = Math.min(d, Math.hypot(e.x - q.x, e.z - q.z));
       if (d > 110 && (e.def.hostile || e.type === 'ghast')) e.dead = true;
       else if (d > 140) e.dead = true;
     }
@@ -1453,6 +1470,8 @@ const SpawnSystem = {
       // space check
       const d = MOB_DEFS[type];
       if (G.world.getBlock(x, y + Math.ceil(d.h) - 1, z) !== 0) return;
+      // MC: no spawns within 24 blocks of ANY player
+      for (const q of worldPlayers()) if (Math.hypot(q.x - x, q.z - z) < 24) return;
       spawnEntity(type, x + .5, y, z + .5);
     } else {
       if (sky < 9) return;

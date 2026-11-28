@@ -64,9 +64,12 @@ class SoundEngine {
     src.stop(now + duration);
   }
 
-  playTone(freq, duration, type = 'triangle', gainVal = 0.2, endFreq = null) {
+  // `delay` (s) schedules on the AudioContext clock — MDN/web.dev ("A tale of
+  // two clocks"): setTimeout-based sequencing jitters and is throttled to 1 s
+  // in background tabs; the audio clock is sample-accurate
+  playTone(freq, duration, type = 'triangle', gainVal = 0.2, endFreq = null, delay = 0) {
     if (!this.ctx || this.masterVol <= 0 || this.sfxVol <= 0) return;
-    const now = this.ctx.currentTime;
+    const now = this.ctx.currentTime + Math.max(0, delay);
     const osc = this.ctx.createOscillator();
     osc.type = type;
     osc.frequency.setValueAtTime(freq, now);
@@ -111,7 +114,7 @@ class SoundEngine {
     this.playNoiseBurst(0.18, mat === 'glass' ? 3600 : 1100, 'bandpass', 0.38, 0.55);
     if (mat === 'glass') {
       this.playTone(1800, 0.12, 'sine', 0.18, 920);
-      setTimeout(() => this.playTone(2400, 0.09, 'sine', 0.14, 1100), 45);
+      this.playTone(2400, 0.09, 'sine', 0.14, 1100, 0.045);
     } else {
       this.playTone(150 + Math.random() * 50, 0.14, 'triangle', 0.22, 65);
     }
@@ -137,9 +140,7 @@ class SoundEngine {
 
   playLevelUp() {
     this.init();
-    [523.25, 659.25, 783.99, 1046.5].forEach((f, idx) => {
-      setTimeout(() => this.playTone(f, 0.28, 'triangle', 0.25), idx * 85);
-    });
+    [523.25, 659.25, 783.99, 1046.5].forEach((f, idx) => this.playTone(f, 0.28, 'triangle', 0.25, null, idx * 0.085));
   }
 
   playSwing() {
@@ -206,7 +207,7 @@ class SoundEngine {
   playPortalTrigger() {
     this.init();
     this.playTone(220, 1.2, 'sine', 0.25, 660);
-    setTimeout(() => this.playTone(330, 1.0, 'triangle', 0.2, 880), 150);
+    this.playTone(330, 1.0, 'triangle', 0.2, 880, 0.15);
   }
 
   playMobSound(type) {
@@ -218,14 +219,14 @@ class SoundEngine {
     else if (type === 'cow') this.playTone(145, 0.45, 'sawtooth', 0.18, 118);
     else if (type === 'sheep') this.playTone(240, 0.32, 'triangle', 0.18, 210);
     else if (type === 'chicken') this.playTone(580, 0.09, 'triangle', 0.15, 420);
-    else if (type === 'villager') { this.playTone(240, 0.28, 'sawtooth', 0.12, 300); setTimeout(() => this.playTone(280, 0.24, 'sawtooth', 0.10, 340), 180); }
+    else if (type === 'villager') { this.playTone(240, 0.28, 'sawtooth', 0.12, 300); this.playTone(280, 0.24, 'sawtooth', 0.10, 340, 0.18); }
     else if (type === 'enderman') this.playTone(190, 0.30, 'sine', 0.22, 480);
     else if (type === 'dragon') this.playTone(85, 0.9, 'sawtooth', 0.40, 42);
   }
 
-  playPianoNote(freq, dur = 2.8) {
+  playPianoNote(freq, dur = 2.8, delay = 0) {
     if (!this.ctx || this.masterVol <= 0 || this.musicVol <= 0) return;
-    const now = this.ctx.currentTime;
+    const now = this.ctx.currentTime + Math.max(0, delay);
     const osc1 = this.ctx.createOscillator();
     const osc2 = this.ctx.createOscillator();
     osc1.type = 'sine';
@@ -269,14 +270,10 @@ class SoundEngine {
       if (Math.random() < 0.35) return; // gentle breathing pauses
       const chord = chords[step % chords.length];
       step++;
-      chord.forEach((f, idx) => {
-        setTimeout(() => {
-          this.playPianoNote(f, 3.2);
-        }, idx * 240 + Math.random() * 60);
-      });
+      chord.forEach((f, idx) => this.playPianoNote(f, 3.2, idx * 0.24 + Math.random() * 0.06));
       if (Math.random() < 0.65) {
         const melody = chord[Math.floor(Math.random() * chord.length)] * 2;
-        setTimeout(() => this.playPianoNote(melody, 2.5), 1150);
+        this.playPianoNote(melody, 2.5, 1.15);
       }
     }, 4500);
   }

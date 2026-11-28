@@ -661,14 +661,18 @@ class Player {
       const drops = resolveDrops(id, cropMeta, tool, fortune);
       for (const [key, count] of drops) dropItem(bx + .5, by + .3, bz + .5, key, count);
       // container contents drop
-      const tek = bx + ',' + by + ',' + bz;
+      const tek = teKey(bx, by, bz);
       const te = G.tileEntities.get(tek);
       if (te) {
-        if (te.items) for (const s of te.items) if (s) dropItem(bx + .5, by + .5, bz + .5, s.key, s.count);
-        if (te.type === 'furnace') {
-          for (const slot of ['input', 'fuel', 'output']) if (te[slot]) dropItem(bx + .5, by + .5, bz + .5, te[slot].key, te[slot].count);
-        }
+        // slots store {id, count, dur, ench} — the item KEY comes from the registry
+        // (the old `s.key` was always undefined → every container's contents vanished)
+        const dropStack = (s) => { if (s && ITEMS[s.id]) dropItem(bx + .5, by + .5, bz + .5, ITEMS[s.id].key, s.count, s.dur, s.ench); };
+        if (te.items) for (const s of te.items) dropStack(s);
+        if (te.type === 'furnace') for (const slot of ['input', 'fuel', 'output']) dropStack(te[slot]);
+        if (te.type === 'brewing') { (te.bottles || []).forEach(dropStack); dropStack(te.ingredient); }
+        if (te.type === 'enchant' || te.type === 'anvil') { dropStack(te.item); dropStack(te.mat); }
         G.tileEntities.delete(tek);
+        broadcastTE(tek); // tells peers the container is gone
       }
       // XP from ores
       if (bl.oreXP && canHarvest(id, tool)) { const [mn, mx] = bl.oreXP; spawnXPOrbs(bx + .5, by + .5, bz + .5, randInt(mn, mx)); }
@@ -1159,7 +1163,7 @@ class Player {
     if (this.gameMode !== 'creative') this.consumeHeld();
     SFX.playPlace(bl.material);
     // tile entity init
-    if (bl.tileEntity && !G.tileEntities.has(px + ',' + py + ',' + pz)) {
+    if (bl.tileEntity && !G.tileEntities.has(teKey(px, py, pz))) {
       const te = { type: bl.tileEntity };
       if (bl.tileEntity === 'chest') te.items = new Array(27).fill(null);
       if (bl.tileEntity === 'furnace') { te.input = null; te.fuel = null; te.output = null; te.burn = 0; te.burnMax = 0; te.cook = 0; }
@@ -1167,7 +1171,8 @@ class Player {
       if (bl.tileEntity === 'brewing') { te.bottles = [null, null, null]; te.ingredient = null; te.fuel = 0; te.fuelItem = null; te.brew = 0; }
       if (bl.tileEntity === 'anvil') { te.item = null; te.mat = null; te.name = ''; }
       if (bl.tileEntity === 'sign') te.lines = ['', ''];
-      G.tileEntities.set(px + ',' + py + ',' + pz, te);
+      G.tileEntities.set(teKey(px, py, pz), te);
+      broadcastTE(teKey(px, py, pz));
     }
   }
 

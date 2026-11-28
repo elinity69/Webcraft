@@ -350,6 +350,8 @@ function explode(x, y, z, power) {
     hurt(e, false);
   }
   if (G.player && !G.player.dead) hurt(G.player, true);
+  // remote players in the blast (the entity authority resolves explosions)
+  if (G.net && G.net.mode !== null && EntSync.isAuthority()) for (const pr of EntSync.proxies()) if (!pr.dead) hurt(pr, true);
 }
 
 // ---------- Interactions ----------
@@ -569,11 +571,17 @@ function WinDragonFight() {
   // called when dragon dies
   UI.updateBossBar(null);
   $('win-screen').classList.add('active');
-  G.state = 'dead';
+  // a state of its own: reusing 'dead' made the main tick run the DEATH flow
+  // (deathTime → death screen) for a living player, and the blind 6 s timer
+  // later forced 'playing' even if the player had quit, died or opened a menu
+  const prevState = G.state === 'dead' ? 'playing' : G.state;
+  G.state = 'win';
+  const token = (WinDragonFight._token = (WinDragonFight._token || 0) + 1);
   setTimeout(() => {
+    if (token !== WinDragonFight._token || G.state !== 'win') return;
     $('win-screen').classList.remove('active');
-    G.state = 'playing';
-    requestPointerLock();
+    G.state = prevState === 'win' ? 'playing' : prevState;
+    if (G.state === 'playing') requestPointerLock();
   }, 6000);
   // place exit portal at (0, y, 0)
   const world = G.world;

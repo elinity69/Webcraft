@@ -646,11 +646,11 @@ const UI = {
   },
 
   openChest(x, y, z) {
-    const key = x + ',' + y + ',' + z;
+    const key = teKey(x, y, z);
     let te = G.tileEntities.get(key);
     if (!te) { te = { type: 'chest', items: new Array(27).fill(null) }; G.tileEntities.set(key, te); }
     if (te.type !== 'chest') return;
-    this.openTE = te; this.openTEPos = key;
+    this.openTE = te; this.openTEPos = key; if (G.net && G.net.mode !== null) G.net.claimTE(key);
     this.craftGrid = null;
     this.openScreen(win => {
       const title = mkEl('div', 'mc-window-title', win, 'Chest');
@@ -663,11 +663,11 @@ const UI = {
   },
 
   openFurnace(x, y, z) {
-    const key = x + ',' + y + ',' + z;
+    const key = teKey(x, y, z);
     let te = G.tileEntities.get(key);
     if (!te) { te = { type: 'furnace', input: null, fuel: null, output: null, burn: 0, burnMax: 0, cook: 0 }; G.tileEntities.set(key, te); }
     if (te.type !== 'furnace') return;
-    this.openTE = te; this.openTEPos = key;
+    this.openTE = te; this.openTEPos = key; if (G.net && G.net.mode !== null) G.net.claimTE(key);
     this.craftGrid = null;
     this.openScreen(win => {
       const title = mkEl('div', 'mc-window-title', win, 'Furnace');
@@ -738,10 +738,10 @@ const UI = {
   },
 
   openEnchanting(x, y, z) {
-    const key = x + ',' + y + ',' + z;
+    const key = teKey(x, y, z);
     let te = G.tileEntities.get(key);
     if (!te) { te = { type: 'enchant', item: null }; G.tileEntities.set(key, te); }
-    this.openTE = te; this.openTEPos = key;
+    this.openTE = te; this.openTEPos = key; if (G.net && G.net.mode !== null) G.net.claimTE(key);
     this.openScreen(win => {
       const title = mkEl('div', 'mc-window-title', win, 'Enchant');
       mkEl('span', '', title);
@@ -1070,6 +1070,11 @@ const UI = {
         }
       }
     }
+    // trading with a replicated villager: the trade state lives on the entity
+    // authority — publish uses/xp/level changes
+    if (this.merchantVillager && this.merchantVillager.replica && G.net && G.net.mode !== null) {
+      EntSync.sendFields(G.net, this.merchantVillager, ['offers', 'tradingXp', 'villagerLevel', 'profession']);
+    }
     this.merchantVillager = null;
     this.selectedTradeIdx = null;
     this.merchantResult = null;
@@ -1082,7 +1087,11 @@ const UI = {
     }
     // restore getSlot/setSlot overrides
     delete this._origPatch;
-    this.openTE = null; this.craftGrid = null;
+    // multiplayer: publish the container's final state and release ownership
+    // (broadcastTE existed but was never called — chests, furnaces and signs
+    // were never synchronized: one player saw items the other didn't)
+    if (this.openTEPos && G.net && G.net.mode !== null) G.net.releaseTE(this.openTEPos);
+    this.openTE = null; this.openTEPos = null; this.craftGrid = null;
     $('container-screen').classList.remove('active');
     $('container-screen').innerHTML = '';
     this.hideTooltip();
@@ -1178,8 +1187,13 @@ const UI = {
 function tickFurnaces() {
   for (const [key, te] of G.tileEntities) {
     if (te.type !== 'furnace') continue;
-    const [x, y, z] = key.split(',').map(Number);
+    const { dim, x, y, z } = teKeyParse(key);
+    if (dim !== (G.dimension | 0)) continue; // a furnace of another dimension is not loaded here
     if (dist2d(x, z, G.player.x, G.player.z) > 128) continue;
+    // multiplayer: exactly ONE client simulates a container (the player using
+    // it, else the nearest player) — two clients cooking the same furnace
+    // produced the output twice (item duplication) and diverged
+    if (G.net && G.net.mode !== null && !G.net.isTEAuthority(key, x, z)) continue;
     let changed = false;
     const inputKey = te.input ? ITEMS[te.input.id].key : null;
     const smeltOut = inputKey ? SMELTING[inputKey] : null;
@@ -1218,6 +1232,7 @@ function tickFurnaces() {
       const facing = m & 7;
       if ((m & 8) !== lit) world.setBlock(x, y, z, B.furnace, facing | lit, { noEdit: false });
     }
+    if (changed && G.net && G.net.mode !== null) G.net.markTEDirty(key);
     if (changed && UI.isOpen() && UI.openTE === te) UI.paintFurnace();
   }
 }
@@ -1290,10 +1305,10 @@ const BREW_FUEL = 'blaze_powder';
 
 // ---------- Sign edit / anvil / brewing UIs ----------
 UI.openSignEdit = function (x, y, z) {
-  const key = x + ',' + y + ',' + z;
+  const key = teKey(x, y, z);
   let te = G.tileEntities.get(key);
   if (!te) { te = { type: 'sign', lines: ['', ''] }; G.tileEntities.set(key, te); }
-  this.openTE = te; this.openTEPos = key;
+  this.openTE = te; this.openTEPos = key; if (G.net && G.net.mode !== null) G.net.claimTE(key);
   this.openScreen(win => {
     mkEl('div', 'mc-window-title', win, 'Edit Sign');
     const wrap = mkEl('div', '', win);
@@ -1311,10 +1326,10 @@ UI.openSignEdit = function (x, y, z) {
 };
 
 UI.openAnvil = function (x, y, z) {
-  const key = x + ',' + y + ',' + z;
+  const key = teKey(x, y, z);
   let te = G.tileEntities.get(key);
   if (!te) { te = { type: 'anvil', item: null, mat: null, name: '' }; G.tileEntities.set(key, te); }
-  this.openTE = te; this.openTEPos = key;
+  this.openTE = te; this.openTEPos = key; if (G.net && G.net.mode !== null) G.net.claimTE(key);
   this.openScreen(win => {
     mkEl('div', 'mc-window-title', win, 'Repair & Name');
     const row = mkEl('div', '', win);
@@ -1389,10 +1404,10 @@ UI.updateAnvilOutput = function () {
 };
 
 UI.openBrewing = function (x, y, z) {
-  const key = x + ',' + y + ',' + z;
+  const key = teKey(x, y, z);
   let te = G.tileEntities.get(key);
   if (!te) { te = { type: 'brewing', bottles: [null, null, null], ingredient: null, fuel: 0, brew: 0 }; G.tileEntities.set(key, te); }
-  this.openTE = te; this.openTEPos = key;
+  this.openTE = te; this.openTEPos = key; if (G.net && G.net.mode !== null) G.net.claimTE(key);
   this.openScreen(win => {
     mkEl('div', 'mc-window-title', win, 'Brewing Stand');
     const row = mkEl('div', '', win);
@@ -1426,8 +1441,10 @@ UI.openBrewing = function (x, y, z) {
 function tickBrewing() {
   for (const [key, te] of G.tileEntities) {
     if (te.type !== 'brewing') continue;
-    const [x, y, z] = key.split(',').map(Number);
+    const { dim, x, z } = teKeyParse(key);
+    if (dim !== (G.dimension | 0)) continue;
     if (dist2d(x, z, G.player.x, G.player.z) > 128) continue;
+    if (G.net && G.net.mode !== null && !G.net.isTEAuthority(key, x, z)) continue;
     let changed = false;
     const ingKey = te.ingredient ? ITEMS[te.ingredient.id].key : null;
     // what would we brew into each bottle?
@@ -1460,6 +1477,7 @@ function tickBrewing() {
         SFX.playXPOrb();
       }
     } else te.brew = Math.max(0, te.brew - 2);
+    if (changed && G.net && G.net.mode !== null) G.net.markTEDirty(key);
     if (changed && UI.isOpen() && UI.openTE === te) UI.paintBrewing();
   }
 }
